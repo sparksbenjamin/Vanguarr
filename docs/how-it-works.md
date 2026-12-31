@@ -253,17 +253,25 @@ offered: movies watched for at least half their runtime and shows with at least 
 episodes; for each shown title the few watched titles that drove its score (same franchise,
 shared people, TMDb related, theme match) come first, then the most watched and recent titles
 - never an alphabet cut. The model must lead with an offered watched title, stay at or under
-110 characters and never cite vote counts, ratings or numbered scores; "Popular in the
-household" is allowed only when there is no watched history, and an empty history may never
-claim watching or liking. Every quoted, based-on or unquoted library title in the line is
-checked (shown-title words and franchise words of the shown title are fine), neutral wording
-is enforced for shared/limited accounts (no kids/family claims, no other usernames, no other
-person's viewing), and a missing, empty, failed, leaking or unverifiable answer leaves the
-existing code-made reason in place — which itself names the watched title when it can ("Same
-franchise as X", "With `<person>` from Y", "Because you watched Z") instead of vote counts or
-ratings. The model limit is 4000 tokens with one logged retry at 8000 when the answer is empty.
-The pass updates only reasons (the SuggestedMedia `reasoning` column and Stremio payload
-`reason`) and never changes list order, membership or the refresh's timing.
+110 characters and never cite vote counts, ratings or numbered scores. With an empty history
+no line may claim watching or liking and popularity boilerplate ("Popular in the household",
+"TMDb favorite") is rejected; the model instead describes what the title is from its facts
+(year, media type, genres, overview). Every quoted, based-on or unquoted library title in
+the line is checked (shown-title words and franchise words of the shown title are fine),
+neutral wording is enforced for shared/limited accounts (no kids/family claims, no other
+usernames, no other person's viewing), and a missing, empty, failed, leaking or unverifiable
+answer leaves the existing code-made reason in place — which itself names the watched title
+when it can ("Same franchise as X", "With `<person>` from Y", "Because you watched Z",
+"From the creator of X") instead of vote counts or ratings. Rejection counts by reason code
+are returned in the task detail and logged per account so failures can be inspected without
+loosening the checks. Verified answers are cached in `list_reason_cache` by title plus reason
+inputs (facts, score parts, offered watched titles, model, prompt version), so a daily run
+asks the model only for new list entries or titles whose inputs changed; the original
+code-made reason is kept in the stored payload for stable inputs and fallback. Accounts are
+processed at most 3 at a time. The model limit is 4000 tokens with one logged retry at 8000
+when the answer is empty. The pass updates only reasons (the SuggestedMedia `reasoning` column
+and Stremio payload `reason`) and never changes list order, membership or the refresh's
+timing.
 
 ## Why The Profiles Matter
 

@@ -18,6 +18,8 @@ Bad, missing, empty or unverified answers keep the code-made reason.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -29,6 +31,7 @@ from sqlalchemy import select
 from app.core.models import (
     LibraryFact,
     LibraryMedia,
+    ListReasonCache,
     PlaybackSession,
     StremioCatalogItem,
     SuggestedMedia,
@@ -40,10 +43,12 @@ logger = logging.getLogger("vanguarr.v037_reasons")
 
 ENGINE = "list_reasons"
 ENGINE_LABEL = "List Reasons"
+REASON_PROMPT_VERSION = "v037-reasons-v3"
 
 MAX_OUTPUT_TOKENS = 4000
 RETRY_MAX_OUTPUT_TOKENS = 8000
 BATCH_SIZE = 8
+MAX_CONCURRENT_USERS = 3
 MAX_REASON_CHARS = 110
 MAX_WATCHED_TITLES = 60
 MAX_OVERVIEW_CHARS = 320
@@ -70,6 +75,11 @@ _RATING_OR_VOTES = re.compile(
     re.I,
 )
 _HOUSEHOLD = re.compile(r"\bpopular in the household\b", re.I)
+_POPULAR_BOILERPLATE = re.compile(
+    r"\bpopular in the household\b|\bhousehold favorite\b|\btmdb favorite\b"
+    r"|\bpopular on tmdb\b|\bfan favorite\b|\bpopular title\b",
+    re.I,
+)
 
 
 def _settings_of(service: Any) -> Any:
@@ -599,8 +609,13 @@ def _shown_entries(service: Any, username: str) -> list[dict[str, Any]]:
             "title": _clean_text(row.title, 200),
             "media_type": _norm_media_type(row.media_type),
             "year": row.production_year,
+            "genres": [],
             "overview": _clean_text(row.overview, MAX_OVERVIEW_CHARS),
-            "code_reason": _clean_text(row.reasoning),
+            "code_reason": (
+                _clean_text(payload.get("list_reason_code"))
+                if "list_reason_code" in payload
+                else _clean_text(row.reasoning)
+            ),
             "score_parts": _score_parts_from_payload(payload),
             "suggested_ids": [row.id],
             "stremio_ids": [],
@@ -618,8 +633,13 @@ def _shown_entries(service: Any, username: str) -> list[dict[str, Any]]:
                 "title": _clean_text(row.title, 200),
                 "media_type": _norm_media_type(row.media_type),
                 "year": row.year,
+                "genres": [],
                 "overview": _clean_text(row.overview, MAX_OVERVIEW_CHARS),
-                "code_reason": _clean_text(payload.get("reason")),
+                "code_reason": (
+                    _clean_text(payload.get("list_reason_code"))
+                    if "list_reason_code" in payload
+                    else _clean_text(payload.get("reason"))
+                ),
                 "score_parts": {},
                 "suggested_ids": [],
                 "stremio_ids": [],
@@ -650,10 +670,12 @@ def build_reason_messages(
         "'driving_watched_titles'. When watched_titles is non-empty, every reason MUST start "
         "with 'Because you watched <one offered watched title>: ' and then explain using the "
         "passed facts/score parts. When watched_titles is empty, NEVER claim the account watched, "
-        "liked, loved or enjoyed anything and never say 'you watched/liked/enjoy'; use neutral "
-        "facts only. At most 110 characters, one concise sentence. Never include vote counts, "
-        "ratings, stars, percentages or numbered scores. Use 'Popular in the household' only "
-        "when watched_titles is empty (nothing better exists). Never mention another person, "
+        "liked, loved or enjoyed anything and never say 'you watched/liked/enjoy'; do NOT use "
+        "'Popular in the household', 'household favorite' or 'TMDB favorite' boilerplate on "
+        "every line; instead say what the title is from its facts (year, media type, genres, "
+        "overview) in one neutral sentence, for example 'A 2024 crime drama about a crew "
+        "planning a heist.'. At most 110 characters, one concise sentence. Never include vote "
+        "counts, ratings, stars, percentages or numbered scores. Never mention another person, "
         "family member, kids, another account or another user's viewing; use neutral wording "
         "suitable for shared and limited accounts. Do not reveal spoilers, twists, endings or "
         "later plot. List every watched title you rely on in 'based_on_titles'. Return ONLY "
@@ -668,6 +690,7 @@ def build_reason_messages(
                 "title": entry["title"],
                 "media_type": entry["media_type"],
                 "year": entry.get("year"),
+                "genres": list(entry.get("genres", [])),
                 "overview": entry.get("overview", ""),
                 "score_parts": entry.get("score_parts", {}),
                 "code_reason": entry.get("code_reason", ""),
@@ -755,20 +778,22 @@ def _contains_library_title(
     return None
 
 
-def validate_reason(
+def _validate_reason_detail(
     raw: Any,
     *,
     history_titles: Iterable[str],
     other_usernames: Iterable[str] = (),
     library_titles: Iterable[str] = (),
     shown_title: str = "",
-) -> tuple[str, list[str]] | None:
-    """Validate one model reason; returns (cleaned reason, based_on_titles) or None."""
+) -> tuple[tuple[str, list[str]] | None, str]:
+    """Validate one model reason; returns ((cleaned reason, based_on_titles) | None, code)."""
     if not isinstance(raw, dict):
-        return None
+        return None, "invalid_shape"
     reason = _clean_text(raw.get("reason"))
-    if not reason or len(reason) > MAX_REASON_CHARS:
-        return None
+    if not reason:
+        return None, "empty_reason"
+    if len(reason) > MAX_REASON_CHARS:
+        return None, "too_long"
     history_lookup = {
         str(title).strip().casefold(): str(title).strip()
         for title in history_titles
@@ -778,19 +803,19 @@ def validate_reason(
     if isinstance(based_raw, str):
         based_raw = [based_raw]
     if not isinstance(based_raw, list):
-        return None
+        return None, "invalid_based_on"
     based: list[str] = []
     for item in based_raw:
         cleaned = _clean_text(item, 160)
         if not cleaned:
             continue
         if cleaned.casefold() not in history_lookup:
-            return None
+            return None, "based_on_not_watched"
         based.append(cleaned)
     # Quoted phrases are treated as named titles and must also be offered history.
     for quoted in _QUOTED.findall(reason):
         if quoted.strip().casefold() not in history_lookup:
-            return None
+            return None, "quoted_title_not_watched"
     # Unquoted library titles must be the shown title, offered history, or franchise words
     # of the shown title.
     blocked = _contains_library_title(
@@ -800,32 +825,53 @@ def validate_reason(
         allowed_titles=set(history_lookup),
     )
     if blocked is not None:
-        return None
+        return None, "library_title_not_offered"
     if _RATING_OR_VOTES.search(reason):
-        return None
+        return None, "rating_or_votes"
     lowered = reason.casefold()
     if re.search(r"\b(kids?|children)\s+watched\b|\byour\s+(kids?|children)\b", lowered):
-        return None
+        return None, "household_leak"
     for pattern in NEUTRAL_LEAK_PATTERNS:
         if pattern.search(reason):
-            return None
+            return None, "household_leak"
     for other in other_usernames:
         name = str(other or "").strip()
         if len(name) >= 3 and re.search(rf"\b{re.escape(name)}\b", reason, re.I):
-            return None
+            return None, "other_username"
     if not history_lookup:
         if based:
-            return None
+            return None, "based_on_not_watched"
         if _EMPTY_CLAIM.search(reason):
-            return None
-        return reason, based
+            return None, "empty_history_claim"
+        if _POPULAR_BOILERPLATE.search(reason):
+            return None, "popular_boilerplate"
+        return (reason, based), "ok"
     # With real history the line must lead with the watched title, and household
     # boilerplate is not allowed while a better watched-title line is possible.
     if _HOUSEHOLD.search(reason):
-        return None
+        return None, "household_with_history"
     if _leading_watched_title(reason, history_lookup) is None:
-        return None
-    return reason, based
+        return None, "missing_watched_lead"
+    return (reason, based), "ok"
+
+
+def validate_reason(
+    raw: Any,
+    *,
+    history_titles: Iterable[str],
+    other_usernames: Iterable[str] = (),
+    library_titles: Iterable[str] = (),
+    shown_title: str = "",
+) -> tuple[str, list[str]] | None:
+    """Validate one model reason; returns (cleaned reason, based_on_titles) or None."""
+    result, _code = _validate_reason_detail(
+        raw,
+        history_titles=history_titles,
+        other_usernames=other_usernames,
+        library_titles=library_titles,
+        shown_title=shown_title,
+    )
+    return result
 
 
 def parse_reason_answer(
@@ -835,24 +881,36 @@ def parse_reason_answer(
     history_titles: Iterable[str],
     other_usernames: Iterable[str] = (),
     library_titles: Iterable[str] = (),
+    rejection_counts: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
+    counts = rejection_counts if rejection_counts is not None else {}
+
+    def reject(code: str) -> None:
+        counts[code] = counts.get(code, 0) + 1
+
     try:
         payload = _extract_json(raw)
     except (TypeError, ValueError, json.JSONDecodeError):
+        reject("bad_json")
         return {}
     items = payload.get("reasons") if isinstance(payload, dict) else None
     if not isinstance(items, list):
+        reject("bad_json")
         return {}
     entries = {str(entry["id"]): entry for entry in batch}
     accepted: dict[str, dict[str, Any]] = {}
+    answered: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
+            reject("invalid_item")
             continue
         entry_id = str(item.get("id") or "").strip()
         entry = entries.get(entry_id)
         if entry is None:
+            reject("unknown_id")
             continue
-        validated = validate_reason(
+        answered.add(entry_id)
+        validated, code = _validate_reason_detail(
             item,
             history_titles=history_titles,
             other_usernames=other_usernames,
@@ -860,9 +918,13 @@ def parse_reason_answer(
             shown_title=str(entry.get("title") or ""),
         )
         if validated is None:
+            reject(code)
             continue
         reason, based = validated
         accepted[entry_id] = {"reason": reason, "based_on_titles": based}
+    for entry_id in entries:
+        if entry_id not in answered:
+            reject("not_returned")
     return accepted
 
 
@@ -903,15 +965,103 @@ def _store_reason_updates(
         for row_id, reason in suggested_reasons.items():
             row = session.get(SuggestedMedia, row_id)
             if row is not None:
+                payload = _parse_payload(row.payload_json)
+                if "list_reason_code" not in payload:
+                    payload["list_reason_code"] = row.reasoning or ""
+                    row.payload_json = json.dumps(payload, ensure_ascii=True)
                 row.reasoning = reason
         for row_id, reason in stremio_reasons.items():
             row = session.get(StremioCatalogItem, row_id)
             if row is None:
                 continue
             payload = _parse_payload(row.payload_json)
+            if "list_reason_code" not in payload:
+                payload["list_reason_code"] = payload.get("reason") or ""
             payload["reason"] = reason
             row.payload_json = json.dumps(payload, ensure_ascii=True)
         session.commit()
+
+
+def _model_name(settings: Any) -> str:
+    model = str(getattr(settings, "llm_model", "") or "").strip()
+    provider = str(getattr(settings, "llm_provider", "") or "").strip()
+    if provider and model:
+        return f"{provider}:{model}"
+    return model or provider or "unknown"
+
+
+def _reason_cache_key(entry: dict[str, Any], model_name: str) -> str:
+    payload = {
+        "v": REASON_PROMPT_VERSION,
+        "model": model_name,
+        "id": entry["id"],
+        "title": entry["title"],
+        "media_type": entry["media_type"],
+        "year": entry.get("year"),
+        "genres": list(entry.get("genres", [])),
+        "overview": entry.get("overview", ""),
+        "score_parts": entry.get("score_parts", {}),
+        "code_reason": entry.get("code_reason", ""),
+        "watched_titles": list(entry.get("_offered_watched", [])),
+        "driving_watched_titles": list(entry.get("_driving_watched", [])),
+    }
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _load_reason_cache(service: Any, cache_keys: Sequence[str]) -> dict[str, dict[str, Any]]:
+    keys = [key for key in dict.fromkeys(cache_keys) if key]
+    if not keys:
+        return {}
+    try:
+        with service.session_scope() as session:
+            rows = list(
+                session.scalars(
+                    select(ListReasonCache).where(ListReasonCache.cache_key.in_(keys))
+                )
+            )
+    except Exception:  # noqa: BLE001 - cache is an optimization; a bad row must not break a run
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        based = _parse_json(row.based_on_json)
+        if not isinstance(based, list):
+            based = []
+        result[str(row.cache_key)] = {
+            "reason": str(row.reason or ""),
+            "based_on_titles": [str(item) for item in based if str(item or "").strip()],
+        }
+    return result
+
+
+def _save_reason_cache(service: Any, records: Sequence[dict[str, Any]]) -> None:
+    if not records:
+        return
+    try:
+        with service.session_scope() as session:
+            for record in records:
+                cache_key = str(record.get("cache_key") or "")
+                if not cache_key:
+                    continue
+                row = session.scalar(
+                    select(ListReasonCache).where(ListReasonCache.cache_key == cache_key)
+                )
+                if row is None:
+                    row = ListReasonCache(cache_key=cache_key)
+                    session.add(row)
+                row.title_key = str(record.get("title_key") or "")
+                row.media_type = str(record.get("media_type") or "")
+                row.title = str(record.get("title") or "")
+                row.input_hash = cache_key
+                row.model = str(record.get("model") or "")
+                row.reason = str(record.get("reason") or "")
+                row.based_on_json = json.dumps(
+                    list(record.get("based_on_titles") or []),
+                    ensure_ascii=True,
+                )
+            session.commit()
+    except Exception as exc:  # noqa: BLE001 - cache save failure must not lose the run
+        logger.warning("List reasons cache save skipped: %s", str(exc)[:160])
 
 
 async def run_list_reasons(
@@ -954,17 +1104,29 @@ async def run_list_reasons(
         task = service._start_task(session, ENGINE)
     task_id = task.id
     detail: dict[str, Any] = {"trigger": trigger_source}
-    counts = {"users": 0, "shown": 0, "decorated": 0, "fallback": 0, "calls": 0}
+    counts = {"users": 0, "shown": 0, "decorated": 0, "fallback": 0, "cached": 0, "calls": 0}
+    total_rejections: dict[str, int] = {}
+    completed_users = 0
     status = "success"
-    current = now or datetime.utcnow()
+    model_name = _model_name(settings)
     library_context = _load_library_context(service)
-    try:
-        for index, username in enumerate(names):
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_USERS)
+
+    async def decorate_user(username: str) -> None:
+        nonlocal completed_users
+        async with semaphore:
             entries = _shown_entries(service, username)
             if not entries:
-                continue
+                return
             counts["users"] += 1
             counts["shown"] += len(entries)
+            for entry in entries:
+                record = _entry_record(entry, library_context)
+                entry["genres"] = (
+                    sorted(str(genre) for genre in (record.get("genres") or set()) if str(genre).strip())
+                    if record
+                    else []
+                )
             eligible = collect_own_history(service, username, context=library_context)
             drivers_by_entry, offered_by_entry, offered_global = _offered_watched(
                 entries,
@@ -981,8 +1143,35 @@ async def run_list_reasons(
                     for name in session.scalars(select(PlaybackSession.username).distinct())
                     if str(name or "").strip() and str(name).strip() != username
                 ]
+            cache_keys = {
+                str(entry["id"]): _reason_cache_key(entry, model_name)
+                for entry in entries
+            }
+            cached_rows = _load_reason_cache(service, list(cache_keys.values()))
             reasons_by_id: dict[str, str] = {}
-            batches = [entries[pos : pos + BATCH_SIZE] for pos in range(0, len(entries), BATCH_SIZE)]
+            missing_entries: list[dict[str, Any]] = []
+            for entry in entries:
+                entry_id = str(entry["id"])
+                cached = cached_rows.get(cache_keys[entry_id])
+                if cached:
+                    validated, _code = _validate_reason_detail(
+                        cached,
+                        history_titles=offered_global,
+                        other_usernames=other_usernames,
+                        library_titles=library_context.get("known_titles", []),
+                        shown_title=str(entry.get("title") or ""),
+                    )
+                    if validated is not None:
+                        reasons_by_id[entry_id] = validated[0]
+                        counts["cached"] += 1
+                        continue
+                missing_entries.append(entry)
+            user_rejections: dict[str, int] = {}
+            cache_records: list[dict[str, Any]] = []
+            batches = [
+                missing_entries[pos : pos + BATCH_SIZE]
+                for pos in range(0, len(missing_entries), BATCH_SIZE)
+            ]
             for batch in batches:
                 counts["calls"] += 1
                 messages = build_reason_messages(batch, offered_global)
@@ -991,6 +1180,7 @@ async def run_list_reasons(
                     counts["calls"] += max(0, calls - 1)
                 except Exception as exc:  # noqa: BLE001 - a model outage must leave code reasons
                     logger.warning("List Reasons batch failed user=%s reason=%s", username, str(exc)[:160])
+                    user_rejections["model_error"] = user_rejections.get("model_error", 0) + len(batch)
                     continue
                 accepted = parse_reason_answer(
                     raw,
@@ -998,11 +1188,36 @@ async def run_list_reasons(
                     history_titles=offered_global,
                     other_usernames=other_usernames,
                     library_titles=library_context.get("known_titles", []),
+                    rejection_counts=user_rejections,
                 )
                 if not accepted:
                     continue
-                for entry_id, value in accepted.items():
+                for entry in batch:
+                    entry_id = str(entry["id"])
+                    value = accepted.get(entry_id)
+                    if value is None:
+                        continue
                     reasons_by_id[entry_id] = value["reason"]
+                    cache_records.append(
+                        {
+                            "cache_key": cache_keys[entry_id],
+                            "title_key": entry_id,
+                            "media_type": str(entry.get("media_type") or ""),
+                            "title": str(entry.get("title") or ""),
+                            "model": model_name,
+                            "reason": value["reason"],
+                            "based_on_titles": value.get("based_on_titles", []),
+                        }
+                    )
+            if user_rejections:
+                logger.warning(
+                    "List reasons rejection counts user=%s counts=%s",
+                    username,
+                    json.dumps(user_rejections, sort_keys=True),
+                )
+                for code, count in user_rejections.items():
+                    total_rejections[code] = total_rejections.get(code, 0) + int(count)
+            _save_reason_cache(service, cache_records)
             suggested_updates: dict[int, str] = {}
             stremio_updates: dict[int, str] = {}
             for entry in entries:
@@ -1025,18 +1240,24 @@ async def run_list_reasons(
                 suggested_reasons=suggested_updates,
                 stremio_reasons=stremio_updates,
             )
+            completed_users += 1
             service._update_task(
                 task_id,
                 status="running",
                 summary=f"Decorated {counts['decorated']} of {counts['shown']} shown title(s).",
-                progress_current=index + 1,
+                progress_current=completed_users,
                 progress_total=len(names),
                 current_label=username[:120],
-                detail_payload={**detail, **counts},
+                detail_payload={**detail, **counts, "rejections": dict(total_rejections)},
             )
+
+    try:
+        await asyncio.gather(*(decorate_user(name) for name in names))
+        rejected_total = sum(total_rejections.values())
         summary = (
-            f"List reasons: {counts['decorated']} decorated, {counts['fallback']} kept code-made "
-            f"reason(s) across {counts['users']} account(s), {counts['calls']} model call(s)."
+            f"List reasons: {counts['decorated']} decorated ({counts['cached']} cached), "
+            f"{counts['fallback']} kept code-made reason(s) across {counts['users']} account(s), "
+            f"{counts['calls']} model call(s), {rejected_total} rejected."
         )
         service._update_task(
             task_id,
@@ -1045,7 +1266,7 @@ async def run_list_reasons(
             progress_current=counts["users"],
             progress_total=len(names),
             current_label="",
-            detail_payload={**detail, **counts},
+            detail_payload={**detail, **counts, "rejections": dict(total_rejections)},
             finished=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -1056,11 +1277,15 @@ async def run_list_reasons(
             status="failed",
             summary=summary,
             current_label="",
-            detail_payload={**detail, **counts},
+            detail_payload={**detail, **counts, "rejections": dict(total_rejections)},
             finished=True,
         )
         raise
-    return {"status": status, "summary": summary, "detail": {**detail, **counts}}
+    return {
+        "status": status,
+        "summary": summary,
+        "detail": {**detail, **counts, "rejections": dict(total_rejections)},
+    }
 
 
 def build_snapshot(service: Any) -> dict[str, Any]:

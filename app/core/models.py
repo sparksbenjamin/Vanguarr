@@ -373,6 +373,32 @@ class ListImpression(Base):
     played_session_pk: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class ListReasonCache(Base):
+    """Cached verified model list reason keyed by title + reason inputs (V-037 part D)."""
+
+    __tablename__ = "list_reason_cache"
+    __table_args__ = (
+        UniqueConstraint("cache_key", name="uq_list_reason_cache_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        index=True,
+    )
+    cache_key: Mapped[str] = mapped_column(String(64), index=True)
+    title_key: Mapped[str] = mapped_column(String(160), default="", index=True)
+    media_type: Mapped[str] = mapped_column(String(16), default="")
+    title: Mapped[str] = mapped_column(String(255), default="")
+    input_hash: Mapped[str] = mapped_column(String(64), default="")
+    model: Mapped[str] = mapped_column(String(160), default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    based_on_json: Mapped[str] = mapped_column(Text, default="[]")
+
+
 class LibraryFact(Base):
     """V-041 cached TMDb facts for one library title (local only; never bundled or committed)."""
 

@@ -22,6 +22,9 @@ class FakeReasonsLLM:
         self.answer_fn = None
         self.empty_below: int | None = None
         self.fail = False
+        self.delay = 0.0
+        self.active = 0
+        self.max_active = 0
 
     async def generate_messages(self, *, messages, max_tokens=None, temperature=None, timeout_seconds=None, purpose=None):
         self.calls.append(
@@ -32,23 +35,30 @@ class FakeReasonsLLM:
                 "purpose": purpose,
             }
         )
-        if self.fail:
-            raise RuntimeError("model down")
-        if self.empty_below is not None and int(max_tokens or 0) < self.empty_below:
-            return ""
-        if self.answer_fn is not None:
-            return self.answer_fn(messages)
-        payload = json.loads(messages[1]["content"])
-        reasons = []
-        for shown in payload["shown"]:
-            reasons.append(
-                {
-                    "id": shown["id"],
-                    "reason": GOOD_REASON,
-                    "based_on_titles": ["Heat"],
-                }
-            )
-        return json.dumps({"reasons": reasons})
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            if self.fail:
+                raise RuntimeError("model down")
+            if self.empty_below is not None and int(max_tokens or 0) < self.empty_below:
+                return ""
+            if self.answer_fn is not None:
+                return self.answer_fn(messages)
+            payload = json.loads(messages[1]["content"])
+            reasons = []
+            for shown in payload["shown"]:
+                reasons.append(
+                    {
+                        "id": shown["id"],
+                        "reason": GOOD_REASON,
+                        "based_on_titles": ["Heat"],
+                    }
+                )
+            return json.dumps({"reasons": reasons})
+        finally:
+            self.active -= 1
 
 
 class Harness:
@@ -519,16 +529,19 @@ def test_empty_history_never_claims_watching_or_liking(tmp_path) -> None:
     prompt = _prompt(harness.llm.calls[0])
     assert prompt["watched_titles"] == []
     assert all(shown["watched_titles"] == [] for shown in prompt["shown"])
+    assert all("genres" in shown for shown in prompt["shown"])
     assert "NEVER claim" in harness.llm.calls[0]["messages"][0]["content"]
+    assert "say what the title is" in harness.llm.calls[0]["messages"][0]["content"]
+    assert result["detail"]["rejections"].get("empty_history_claim", 0) >= 1
 
-    def neutral(messages):
+    def popular_boilerplate(messages):
         payload = json.loads(messages[1]["content"])
         return json.dumps(
             {
                 "reasons": [
                     {
                         "id": shown["id"],
-                        "reason": "Popular in the household.",
+                        "reason": "Popular in the household and a TMDb favorite.",
                         "based_on_titles": [],
                     }
                     for shown in payload["shown"]
@@ -536,10 +549,37 @@ def test_empty_history_never_claims_watching_or_liking(tmp_path) -> None:
             }
         )
 
-    harness.llm.answer_fn = neutral
+    harness.llm.answer_fn = popular_boilerplate
+    result = harness.run()
+    assert result["detail"]["decorated"] == 0
+    assert result["detail"]["rejections"].get("popular_boilerplate") == 2
+    assert {row.reasoning for row in harness.suggested()} == {
+        "matches themes from your viewing",
+        "recommended from titles you watched",
+    }
+
+    def describes_title(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "A 2024 crime drama about a crew planning a heist.",
+                        "based_on_titles": [],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = describes_title
     result = harness.run()
     assert result["detail"]["decorated"] == 2
-    assert all(row.reasoning == "Popular in the household." for row in harness.suggested())
+    assert all(
+        row.reasoning == "A 2024 crime drama about a crew planning a heist."
+        for row in harness.suggested()
+    )
 
 
 def test_unquoted_library_titles_checked_but_shown_franchise_words_allowed(tmp_path) -> None:
@@ -647,4 +687,126 @@ def test_style_lead_length_no_ratings_and_household_rules(tmp_path) -> None:
     assert validate(
         {"reason": "Popular in the household.", "based_on_titles": []},
         history_titles=[], library_titles=library, shown_title=shown,
+    ) is None
+    assert validate(
+        {"reason": "A 2024 crime drama about a crew planning a heist.", "based_on_titles": []},
+        history_titles=[], library_titles=library, shown_title=shown,
     ) is not None
+
+
+def test_rejection_counts_by_reason_are_returned_and_logged(tmp_path, caplog) -> None:
+    harness = Harness(tmp_path)
+
+    def mixed_bad(messages):
+        payload = json.loads(messages[1]["content"])
+        out = []
+        for shown in payload["shown"]:
+            if shown["title"] == "Heat 2":
+                reason = "Because you watched Heat: " + ("x" * 100)
+            else:
+                reason = "Because you watched Heat: rated 8.4 with 11,350 votes."
+            out.append({"id": shown["id"], "reason": reason, "based_on_titles": ["Heat"]})
+        return json.dumps({"reasons": out})
+
+    harness.llm.answer_fn = mixed_bad
+    result = harness.run()
+    assert result["detail"]["decorated"] == 0
+    assert result["detail"]["rejections"] == {
+        "too_long": 1,
+        "rating_or_votes": 1,
+    }
+    assert "List reasons rejection counts" in caplog.text
+    assert "too_long" in caplog.text and "rating_or_votes" in caplog.text
+
+
+def test_reason_cache_skips_unchanged_titles_and_asks_for_new_or_changed(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    first = harness.run()
+    assert first["detail"]["decorated"] == 2
+    assert first["detail"]["cached"] == 0
+    assert len(harness.llm.calls) == 1
+
+    second = harness.run()
+    assert second["detail"]["decorated"] == 2
+    assert second["detail"]["cached"] == 2
+    assert len(harness.llm.calls) == 1
+    assert all(row.reasoning == GOOD_REASON for row in harness.suggested())
+
+    with harness.session_factory() as session:
+        session.add(
+            SuggestedMedia(
+                jellyfin_user_id="alex-id",
+                username="alex",
+                rank=2,
+                media_type="tv",
+                title="New Show",
+                overview="A new mystery.",
+                production_year=2026,
+                score=1.0,
+                reasoning="Available in your library",
+                payload_json=json.dumps({"title_key": "tv:99", "recipe": {"reasons": []}}),
+            )
+        )
+        session.commit()
+    third = harness.run()
+    assert third["detail"]["decorated"] == 3
+    assert third["detail"]["cached"] == 2
+    assert len(harness.llm.calls) == 2
+
+    with harness.session_factory() as session:
+        row = session.scalar(select(SuggestedMedia).where(SuggestedMedia.title == "Heat 2"))
+        row.overview = "Changed overview about a crew."
+        session.commit()
+    fourth = harness.run()
+    assert fourth["detail"]["decorated"] == 3
+    assert fourth["detail"]["cached"] == 2
+    assert len(harness.llm.calls) == 3
+
+
+def test_runs_at_most_three_accounts_in_parallel(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.clear_sessions()
+    with harness.session_factory() as session:
+        session.execute(delete(SuggestedMedia))
+        session.execute(delete(StremioCatalogItem))
+        for pos in range(5):
+            session.add(
+                SuggestedMedia(
+                    jellyfin_user_id=f"user-{pos}",
+                    username=f"user{pos}",
+                    rank=1,
+                    media_type="movie",
+                    title=f"Movie {pos}",
+                    overview="A crime drama about a crew.",
+                    production_year=2024,
+                    score=1.0,
+                    reasoning="Available in your library",
+                    payload_json=json.dumps(
+                        {"title_key": f"movie:{500 + pos}", "recipe": {"reasons": []}}
+                    ),
+                )
+            )
+        session.commit()
+
+    def describes(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "A 2024 crime drama about a crew planning a heist.",
+                        "based_on_titles": [],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = describes
+    harness.llm.delay = 0.05
+    result = harness.run()
+    assert result["detail"]["users"] == 5
+    assert result["detail"]["decorated"] == 5
+    assert harness.llm.max_active <= 3
+    assert harness.llm.max_active >= 2
