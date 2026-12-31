@@ -186,6 +186,11 @@ Session sources, in order:
   Jellyfin's database files are never opened. The request shape and response fields (`colums`,
   `results`, `message`) come from the plugin source
   (`Jellyfin.Plugin.PlaybackReporting/Api/PlaybackReportingActivityController.cs`).
+  When the plugin answers HTTP 500 `database is locked`, the query is retried once after a
+  short wait; if it is still busy the run is skipped quietly (the task is not marked failed)
+  and the next scheduled run tries again. Real errors (404/401/403/400, other 5xx, malformed
+  data) keep their normal handling, including the active-sessions fallback for an unreachable
+  plugin.
 * **Jellyfin active sessions (fallback).** Without the plugin, each sync polls Jellyfin's
   `/Sessions` feed and accumulates play position into sessions of its own (`source = vanguarr`),
   closing a session when the device stops playing the item.

@@ -10,6 +10,8 @@ be linked back to it.
 
 from __future__ import annotations
 
+import asyncio
+
 import json
 import logging
 import re
@@ -53,6 +55,7 @@ LAST_SOURCE_KEY = "last_source"
 
 PLUGIN_PAGE_SIZE = 500
 MAX_PLUGIN_ROWS_PER_RUN = 4000
+PLUGIN_BUSY_RETRY_SECONDS = 1.0
 MAX_ITEM_LOOKUP_BATCH = 50
 MAX_ITEM_LOOKUPS_PER_RUN = 300  # legacy cap kept for callers; None (default) fills to completion
 LOOKUP_PAUSE_SECONDS = 0.05
@@ -90,6 +93,36 @@ PLUGIN_COLUMN_ALIASES = {
 
 class PluginUnavailable(RuntimeError):
     """Raised when the Playback Reporting plugin is not installed or not usable over HTTP."""
+
+
+class PluginBusy(RuntimeError):
+    """Raised when the Playback Reporting plugin still answers HTTP 500 database-is-locked.
+
+    A busy answer is not a failure: the run is skipped quietly and the next scheduled run
+    tries again.
+    """
+
+
+def _is_plugin_busy_error(text: str) -> bool:
+    lowered = str(text or "").casefold()
+    return "database is locked" in lowered or "database table is locked" in lowered
+
+
+async def _playback_reporting_query_with_retry(client: Any, query: str) -> dict[str, Any]:
+    """Run one Playback Reporting query; a busy (500 database is locked) answer retries once."""
+    try:
+        return await client.playback_reporting_query(query)
+    except ExternalServiceError as exc:
+        if not _is_plugin_busy_error(str(exc)):
+            raise
+        logger.info("Playback Reporting answered busy (database is locked); retrying once.")
+        await asyncio.sleep(PLUGIN_BUSY_RETRY_SECONDS)
+        try:
+            return await client.playback_reporting_query(query)
+        except ExternalServiceError as retry_exc:
+            if _is_plugin_busy_error(str(retry_exc)):
+                raise PluginBusy(f"Playback Reporting is busy ({str(retry_exc)[:160]}).") from retry_exc
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +376,9 @@ async def _import_playback_reporting(
     while fetched < MAX_PLUGIN_ROWS_PER_RUN:
         query = build_plugin_query(cursor)
         try:
-            payload = await client.playback_reporting_query(query)
+            payload = await _playback_reporting_query_with_retry(client, query)
+        except PluginBusy:
+            raise
         except ClientConfigError as exc:
             raise PluginUnavailable(str(exc)) from exc
         except ExternalServiceError as exc:
@@ -542,8 +577,6 @@ async def _resolve_item_metadata(
     caller passes limit); each batch is committed before the next request, so an interrupted run
     resumes where it stopped.
     """
-    import asyncio
-
     pause_sleep = sleep or asyncio.sleep
     client = service._jellyfin_client()
     with service.session_scope() as session:
@@ -1276,6 +1309,25 @@ async def run_viewing_record(
         try:
             imported = await _import_playback_reporting(service, settings=settings, tz=tz, users=users)
             source_used = PLUGIN_SOURCE
+        except PluginBusy as exc:
+            # One busy answer was retried and the plugin is still locked: skip this run
+            # quietly (never a failed task) and let the next scheduled run try again.
+            summary = (
+                "Playback Reporting is busy (database is locked); this run was skipped quietly "
+                "until the next scheduled run."
+            )
+            logger.info("Viewing Record skipped this run quietly: %s", exc)
+            detail["busy_skipped"] = True
+            detail["source"] = PLUGIN_SOURCE
+            service._update_task(
+                task_id,
+                status="success",
+                summary=summary,
+                current_label="",
+                detail_payload=detail,
+                finished=True,
+            )
+            return {"status": "success", "summary": summary, "detail": detail}
         except PluginUnavailable as exc:
             logger.info("Viewing Record falls back to active sessions: %s", exc)
             with service.session_scope() as session:
