@@ -306,21 +306,21 @@ titles). The change is judged before it ships:
   Run it with
   `python -m app.judge replay-v041 --export <v041-judge-export.json> --variants v041_recipe_seasonal`
   and compare against `RECIPE`.
-* **Product switch `seasonal_damping_enabled`** - off by default, under Settings > Tuning
-  ("Damp Out-Of-Season Holiday Titles"). When on and `SCORING_VERSION` is `v041_recipe`, the
-  recipe lists subtract the same penalty from Christmas titles outside the season (at the
-  moment the list is built), with the same personal exemption. It does nothing for other
-  scoring versions or while the switch is off.
+* **Product switch `seasonal_damping_enabled`** - on by default, under Settings > Tuning
+  ("Damp Out-Of-Season Holiday Titles"); it only does anything when `SCORING_VERSION` is
+  `v041_recipe`. On, the recipe lists subtract the same penalty from Christmas titles outside
+  the season (at the moment the list is built), with the same personal exemption. Turn it
+  off to stop damping while keeping the recipe.
 
 The season signal is data-driven from the stored facts, never a title list:
 `app/core/seasonality.py` counts a title as a Christmas title when its title, collection name
-or a genre says so (Christmas/Xmas/Santa), or when a stored Christmas keyword is backed by
-the overview (the overview also says Christmas). An incidental Christmas keyword alone is
-not enough, and the generic words holiday(s) and new year are not evidence by themselves
-(titles such as Coco or Forrest Gump stay untouched). Titles whose name does not say
-Christmas (Home Alone 1 and 2, Elf, The Grinch, It's a Wonderful Life) are caught by their
-overview-backed Christmas keyword. The penalty is one documented constant
-(`OUT_OF_SEASON_PENALTY = 48.0`).
+or a genre says so (Christmas/Xmas/Santa), or when the stored overview says Christmas and the
+stored keywords include a Christmas term or `holiday`/`holidays`. An overview alone is not
+enough, an incidental keyword without an overview is not enough, and the generic words
+holiday(s) and new year are not evidence by themselves (titles such as Coco or Forrest Gump
+stay untouched). Titles whose name does not say Christmas (Home Alone 1 and 2, Elf,
+The Grinch, It's a Wonderful Life) are caught by their overview-backed keywords. The penalty
+is one documented constant (`OUT_OF_SEASON_PENALTY = 48.0`).
 
 The first fill gates the switch and is a one-time milestone: until every library title has its
 TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback

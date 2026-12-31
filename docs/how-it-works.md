@@ -206,12 +206,12 @@ with the recipe when switched on, with today's path when switched back.
 
 Out-of-season Christmas titles are a judged change: the replay variant
 `v041_recipe_seasonal` detects Christmas titles from the stored facts (title, collection or
-genre says Christmas, or a Christmas keyword backed by the overview; generic holiday/new-year
-words and unbacked keywords do not count) and pushes them out of the top of the list outside
-1 November..1 January server-local, unless the person's own history shows a Christmas title
-watched out of season; inside the season it matches `RECIPE`. The product switch
-(`seasonal_damping_enabled`) is off by default and only takes effect through the recipe list
-path, so nothing changes until Ben's live replay decides.
+genre says Christmas, or the overview says Christmas with a Christmas or holiday/holidays
+keyword; generic holiday/new-year words alone and overview- or keyword-only matches do not
+count) and pushes them out of the top of the list outside 1 November..1 January
+server-local, unless the person's own history shows a Christmas title watched out of season;
+inside the season it matches `RECIPE`. The product switch (`seasonal_damping_enabled`) is on
+by default and only takes effect through the V-041 recipe list path.
 
 Parental limits are enforced before any list is built: for a limited Jellyfin account, titles
 above its limit or without a usable rating (library `OfficialRating`, else the TMDb

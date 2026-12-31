@@ -191,8 +191,8 @@ class Harness:
 def fake_scorer(result_by_type: dict[str, list[dict]]):
     calls: list[dict] = []
 
-    def score(recipe_input, *, username):
-        calls.append({"input": recipe_input, "username": username})
+    def score(recipe_input, *, username, **kwargs):
+        calls.append({"input": recipe_input, "username": username, "kwargs": kwargs})
         titles = []
         for media_type, entries in result_by_type.items():
             for entry in entries:
@@ -704,7 +704,7 @@ def test_list_refresh_waits_while_playback_reporting_import_is_pending(tmp_path)
     assert {call["username"] for call in scorer.calls} == {"alice", "bob"}
 
 
-def test_seasonal_damping_is_off_by_default_and_only_wired_through_the_recipe(tmp_path) -> None:
+def test_seasonal_damping_is_on_by_default_for_the_recipe_and_only_wired_through_it(tmp_path) -> None:
     calls: list[dict] = []
 
     def scorer(recipe_input, **kwargs):
@@ -713,9 +713,29 @@ def test_seasonal_damping_is_off_by_default_and_only_wired_through_the_recipe(tm
 
     from app.core.settings import Settings as _Settings
 
-    assert _Settings().seasonal_damping_enabled is False
+    assert _Settings().seasonal_damping_enabled is True
 
-    off = Harness(tmp_path / "off")
+    default = Harness(tmp_path / "default")
+    default.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
+    default.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
+    default.add_session(source_key="pr:1", item_id=MOVIE_OWNED)
+    default.complete_fill()
+    result = asyncio.run(
+        v041_lists.refresh_v041_lists(
+            default.service, scorer=scorer, now=datetime(2026, 1, 15, 12, 0, 0)
+        )
+    )
+    assert result["status"] == "success"
+    assert calls
+    for call in calls:
+        assert call["kwargs"]["damp_out_of_season"] is True
+        assert call["kwargs"]["reference_ts"] == datetime(
+            2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc
+        ).timestamp()
+    assert default.service.get_v041_lists_snapshot()["seasonal_damping_enabled"] is True
+
+    calls.clear()
+    off = Harness(tmp_path / "off", seasonal_damping_enabled=False)
     off.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
     off.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
     off.add_session(source_key="pr:1", item_id=MOVIE_OWNED)
@@ -729,26 +749,6 @@ def test_seasonal_damping_is_off_by_default_and_only_wired_through_the_recipe(tm
     assert calls
     assert all(set(call["kwargs"]) == {"username"} for call in calls)
     assert off.service.get_v041_lists_snapshot()["seasonal_damping_enabled"] is False
-
-    calls.clear()
-    on = Harness(tmp_path / "on", seasonal_damping_enabled=True)
-    on.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
-    on.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
-    on.add_session(source_key="pr:1", item_id=MOVIE_OWNED)
-    on.complete_fill()
-    result = asyncio.run(
-        v041_lists.refresh_v041_lists(
-            on.service, scorer=scorer, now=datetime(2026, 1, 15, 12, 0, 0)
-        )
-    )
-    assert result["status"] == "success"
-    assert calls
-    for call in calls:
-        assert call["kwargs"]["damp_out_of_season"] is True
-        assert call["kwargs"]["reference_ts"] == datetime(
-            2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc
-        ).timestamp()
-    assert on.service.get_v041_lists_snapshot()["seasonal_damping_enabled"] is True
 
 
 def test_kickoff_launches_first_fill_work_only_when_sources_are_ready(tmp_path) -> None:

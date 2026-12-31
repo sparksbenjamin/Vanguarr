@@ -191,19 +191,27 @@ def test_detection_is_narrow_title_collection_genre_or_overview_backed_keyword()
     assert seasonality.is_seasonal_title({"title": "Ordinary"}, {"collection_name": "Christmas Classics Collection"}) is True
     assert seasonality.is_seasonal_title({"title": "Ordinary", "genres": ["Christmas"]}, {}) is True
 
-    # Known titles whose name does not say it, caught by a Christmas keyword backed by the overview.
-    for name, overview in (
-        ("Home Alone", "A boy is left behind when his family leaves for Christmas vacation."),
-        ("Home Alone 2: Lost in New York", "Kevin goes to New York for Christmas and meets burglars."),
-        ("Elf", "A human raised as an elf travels to New York at Christmas."),
-        ("The Grinch", "The Grinch plots to ruin Christmas for the town."),
-        ("It's a Wonderful Life", "An angel visits a man on Christmas Eve."),
+    # Known titles whose name does not say it, caught by an overview that says Christmas plus
+    # a stored Christmas, holiday or holidays keyword (Elf/Grinch keyword; Home Alone 1/2 and
+    # It's a Wonderful Life stored holiday keywords on the real library).
+    for name, keywords, overview in (
+        ("Home Alone", ["holiday", "family"], "A boy is left behind when his family leaves for Christmas vacation."),
+        ("Home Alone 2: Lost in New York", ["holidays", "family"], "Kevin goes to New York for Christmas and meets burglars."),
+        ("Elf", ["christmas"], "A human raised as an elf travels to New York at Christmas."),
+        ("The Grinch", ["christmas"], "The Grinch plots to ruin Christmas for the town."),
+        ("It's a Wonderful Life", ["holiday"], "An angel visits a man on Christmas Eve."),
     ):
         assert seasonality.is_seasonal_title(
-            {"title": name}, {"keywords": ["christmas"], "overview": overview}
+            {"title": name}, {"keywords": keywords, "overview": overview}
         ) is True
 
-    # An incidental Christmas keyword alone is not enough.
+    # Overview alone is not enough (The Impossible, Psych 2 shape), and neither is a keyword alone.
+    assert seasonality.is_seasonal_title(
+        {"title": "The Impossible"}, {"keywords": ["tsunami", "family"], "overview": "A family is torn apart by a Christmas tsunami."}
+    ) is False
+    assert seasonality.is_seasonal_title(
+        {"title": "Psych 2"}, {"keywords": ["holiday", "detective"], "overview": "A detective solves a case during the holidays."}
+    ) is False
     assert seasonality.is_seasonal_title(
         {"title": "Random Movie"}, {"keywords": ["christmas", "bank"], "overview": "A bank heist in the city."}
     ) is False
@@ -394,8 +402,8 @@ def test_seasonal_judge_variant_exists_and_product_switch_defaults_off() -> None
     variant = get_variant("v041_recipe_seasonal")
     assert variant.rank_with_context is score_recipe_for_judge_context_seasonal
     assert "out-of-season" in variant.description
-    assert Settings().seasonal_damping_enabled is False
-    assert Settings(seasonal_damping_enabled=True).seasonal_damping_enabled is True
+    assert Settings().seasonal_damping_enabled is True
+    assert Settings(seasonal_damping_enabled=False).seasonal_damping_enabled is False
     definitions = {definition.key: definition for definition in DB_MANAGED_SETTING_FIELDS}
     assert definitions["seasonal_damping_enabled"].input_type == "checkbox"
     assert definitions["seasonal_damping_enabled"].group == "Tuning"

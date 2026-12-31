@@ -104,12 +104,19 @@ def _string_values(value: Any) -> list[str]:
     return []
 
 
+def _keyword_has_holiday_word(keyword: Any) -> bool:
+    words = _normalize_words(keyword).split()
+    return "holiday" in words or "holidays" in words
+
+
 def is_seasonal_title(title: dict[str, Any], facts: dict[str, Any]) -> bool:
     """Data-driven Christmas detection from stored TMDb facts and the library title.
 
     Direct evidence: the title words, the collection name, or a genre says Christmas.
-    Backed evidence: a stored Christmas keyword plus an overview that says Christmas.
-    Generic words (holiday(s), new year) and an unbacked keyword never count.
+    Backed evidence: an overview that says Christmas plus either a stored Christmas keyword
+    or a stored holiday/holidays keyword (which catches Home Alone 1/2 and It's a Wonderful
+    Life). An overview alone, a generic keyword without an overview, and an unbacked
+    keyword never count.
     """
     title_data = title if isinstance(title, dict) else {}
     facts_data = facts if isinstance(facts, dict) else {}
@@ -125,10 +132,12 @@ def is_seasonal_title(title: dict[str, Any], facts: dict[str, Any]) -> bool:
         return True
 
     keywords = _string_values(facts_data.get("keywords"))
-    if not any(has_christmas_term(keyword) for keyword in keywords):
-        return False
     overview = facts_data.get("overview") or title_data.get("overview") or ""
-    return has_christmas_term(overview)
+    if not has_christmas_term(overview):
+        return False
+    if any(has_christmas_term(keyword) for keyword in keywords):
+        return True
+    return any(_keyword_has_holiday_word(keyword) for keyword in keywords)
 
 
 def resolve_timezone(tz: str | tzinfo | None) -> tzinfo | None:
