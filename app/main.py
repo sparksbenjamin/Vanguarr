@@ -368,6 +368,7 @@ async def root(request: Request) -> HTMLResponse:
             "recent_logs": service.get_logs(limit=8),
             "task_runs": service.get_task_runs(limit=6),
             "profiles": service.list_profiles(),
+            "list_feedback": service.get_list_feedback(),
             "scheduler_jobs": request.app.state.scheduler.snapshot(),
             "settings": settings,
             "health_service_labels": {

@@ -73,7 +73,7 @@
     </div>
   </section>
 
-  <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+  <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
     <article class="metric-card">
       <p class="panel-kicker">System</p>
       <div class="mt-3 flex items-end justify-between gap-4">
@@ -98,6 +98,18 @@
       <p class="panel-kicker">Failures Logged</p>
       <p class="mt-3 text-2xl font-semibold">{{ dashboard.request_failures }}</p>
       <p class="mt-2 text-sm text-[var(--text-soft)]">Decision rows with an error attached.</p>
+    </article>
+    <article class="metric-card" data-list-feedback-tile>
+      <p class="panel-kicker">List Feedback</p>
+      {% if list_feedback.started_titles %}
+      <p class="mt-3 text-2xl font-semibold">{{ list_feedback.started_after_list }} of {{ list_feedback.started_titles }}</p>
+      <p class="mt-2 text-sm text-[var(--text-soft)]">
+        Started titles that had been on a list before playing{% if list_feedback.share_after_list is not none %} ({{ "%.0f"|format(list_feedback.share_after_list * 100) }}%){% endif %}.
+      </p>
+      {% else %}
+      <p class="mt-3 text-xl font-semibold">No plays yet</p>
+      <p class="mt-2 text-sm text-[var(--text-soft)]">Started titles that had been on a list before playing will appear here.</p>
+      {% endif %}
     </article>
   </div>
 

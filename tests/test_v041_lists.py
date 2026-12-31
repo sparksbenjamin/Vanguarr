@@ -549,6 +549,70 @@ def test_scheduler_registers_v041_lists_only_for_the_recipe_version(tmp_path) ->
     assert "v041_lists" in recipe_jobs
 
 
+def test_dashboard_shows_the_list_feedback_tile(tmp_path) -> None:
+    from sqlalchemy import delete
+
+    from app.main import app
+
+    username = "tile-test-user"
+    item_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaab"
+
+    with TestClient(app) as client:
+        # Empty state first: the tile is present and explains what will fill it.
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "List Feedback" in page.text
+        assert "data-list-feedback-tile" in page.text
+        assert "had been on a list before playing" in page.text
+
+        service = app.state.vanguarr
+        try:
+            with service.session_scope() as session:
+                session.add(
+                    PlaybackSession(
+                        source="playback_reporting",
+                        source_key="test-tile:1",
+                        username=username,
+                        item_id=item_id,
+                        item_type="Movie",
+                        kind="movie",
+                        title="Tile Test Film",
+                        started_at=datetime(2026, 12, 30, 20, 0, 0),
+                        duration_seconds=6900,
+                        runtime_seconds=7200,
+                        device="Test",
+                        is_tiny=False,
+                        is_autoplay=False,
+                        is_invalid=False,
+                    )
+                )
+                session.add(
+                    ListImpression(
+                        username=username,
+                        list_key="suggested_movies",
+                        media_type="movie",
+                        title_key="name:movie:tile-test-film",
+                        title="Tile Test Film",
+                        first_shown_at=datetime(2026, 12, 1),
+                        last_shown_at=datetime(2026, 12, 1),
+                        scoring_version="v041_recipe",
+                        played_at=datetime(2026, 12, 30, 20, 0, 0),
+                    )
+                )
+
+            feedback = client.get("/api/settings/v041-lists/status").json()["snapshot"]["list_feedback"]
+            assert feedback["started_titles"] >= 1
+            assert feedback["started_after_list"] >= 1
+
+            page = client.get("/")
+            assert page.status_code == 200
+            assert f"{feedback['started_after_list']} of {feedback['started_titles']}" in page.text
+        finally:
+            with service.session_scope() as session:
+                session.execute(delete(PlaybackSession).where(PlaybackSession.source_key == "test-tile:1"))
+                session.execute(delete(ListImpression).where(ListImpression.username == username))
+
+
 def test_status_endpoint_and_scheduling_setting_are_visible(tmp_path) -> None:
     from app.main import app
 
