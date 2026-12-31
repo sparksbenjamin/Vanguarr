@@ -150,6 +150,8 @@ def test_library_sync_keeps_a_resolved_tmdb_id_and_drops_it_when_imdb_changes(tm
 
 def test_first_fill_is_a_one_time_milestone_and_the_recipe_stays_active(tmp_path, monkeypatch) -> None:
     harness = Harness(tmp_path)
+    # TMDb configured: pending facts are meaningful (without TMDb the fill no longer waits).
+    harness.service.tmdb.enabled = True
     # Give the library title a library rating so a limited account keeps it.
     harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
     with harness.session_factory() as session:

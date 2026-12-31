@@ -116,7 +116,16 @@ def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
     from app.core import library_facts, viewing_record
 
     current = now or datetime.utcnow()
-    facts_pending = library_facts.count_pending_facts(service, now=now)
+    # Without TMDb there is nothing to fetch: the facts fill cannot run, so it must not hold
+    # the first fill back. Scoring falls back to the library genres and overviews.
+    tmdb_enabled = False
+    try:
+        tmdb_enabled = bool(getattr(getattr(service, "tmdb", None), "enabled", False))
+    except Exception:  # noqa: BLE001 - a broken TMDb settings object must not block the fill
+        tmdb_enabled = False
+    facts_pending = (
+        library_facts.count_pending_facts(service, now=now) if tmdb_enabled else 0
+    )
     details_pending = viewing_record.count_pending_item_details(service)
     import_pending = viewing_record.import_pending(service)
     completed_at = _read_first_fill_at(service)

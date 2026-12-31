@@ -79,10 +79,11 @@ record.
 5. Check Health and the new List Feedback tile. If you use the Jellyfin plugin, install the
    matching 10.11 (`1.2.9.0`) or 12.3 (`1.2.10.0`) plugin build.
 
-The new scoring is opt-in in this release: `Scoring Version` stays `baseline` on existing
-installs until you choose `v041_recipe` in Settings → Tuning. Switching to `v041_recipe`
-rebuilds the lists right away once the first fill is complete. The Decision Engine keeps
-today's scoring for requests.
+New installs start on the new scoring (`v041_recipe`). Existing installs keep the scoring
+they run today — if it was `baseline`, it stays `baseline` — until you choose `v041_recipe`
+in Settings → Tuning; switching rebuilds the lists right away once the first fill is complete.
+An explicit `SCORING_VERSION` environment value wins. The Decision Engine keeps today's
+scoring for requests.
 
 ## What changes by itself after upgrade
 
@@ -94,6 +95,8 @@ today's scoring for requests.
   when the recipe is active), Damp Out-Of-Season Holiday Titles on (only does anything while
   Scoring Version is `v041_recipe`), List Reasons Enabled off (optional model-written
   reasons). Existing custom settings are preserved.
+* A fresh install starts on `v041_recipe` and its first fill finishes by itself; without a
+  TMDb key or watch history the recipe still builds starter lists from the library data.
 * A first viewing-record import and the first TMDb facts fill run in the background; until
   facts and item details finish, scoring falls back to library data and existing suggestion
   lists are not emptied.

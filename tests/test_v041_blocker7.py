@@ -305,8 +305,12 @@ def test_settings_save_switches_the_recipe_and_back(tmp_path, monkeypatch) -> No
 
     with TestClient(main_module.app) as client:
         app = main_module.app
+        fresh_scoring = str(main_module.current_settings(app, force=True).scoring_version or "baseline")
+        # A fresh install now starts on the recipe: put this app on baseline first so the
+        # switch to the recipe and back is exercised.
+        app.state.settings.manager.save_settings({"scoring_version": "baseline"}, [])
         settings = main_module.current_settings(app, force=True)
-        original_scoring = str(settings.scoring_version or "baseline")
+        original_scoring = "baseline"
         runner = app.state.background_runner
         launches: list[tuple[str, Any]] = []
         monkeypatch.setattr(
@@ -367,7 +371,7 @@ def test_settings_save_switches_the_recipe_and_back(tmp_path, monkeypatch) -> No
             assert ("stremio_catalog", "settings_switch") in launches
             assert main_module.current_settings(app, force=True).scoring_version == original_scoring
         finally:
-            app.state.settings.manager.save_settings({"scoring_version": original_scoring}, [])
+            app.state.settings.manager.save_settings({"scoring_version": fresh_scoring}, [])
             main_module.apply_runtime_settings(app, force=True)
 
 

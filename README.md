@@ -61,6 +61,7 @@ flowchart LR
 
 Vanguarr is **explainable by design**: code ranks first, and an LLM only gets a vote.
 
+* **New scoring by default for new installs:** Vanguarr 1.0 starts new installs on the V-041 recipe (per-person suggestions ranked from the full viewing record; see the Configuration Reference for `SCORING_VERSION`). Existing installs keep the scoring they run today and can switch in Settings → Tuning.
 * **Deterministic scoring in code** ranks every candidate from watch-history seeds, Seer recommendations and trending, with optional TMDb enrichment. A title is requested only when its final score clears `Request Threshold` (default `0.72`); everything below is logged as an ignored decision.
 * **Optional LLM vote:** `AI Decision Weight` (0% = all code, 100% = all AI, default 25%) sets how much the final score leans on a model. Run a local model with Ollama or connect hosted providers; without a working LLM, Vanguarr still decides on code alone.
 * **Guardrails:** `Global Exclusions` (default `No Horror,No Reality TV`) apply to every decision, and titles already in the library, already requested, already watched or already favourited for that person are skipped.

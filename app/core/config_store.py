@@ -55,13 +55,25 @@ class SettingsManager:
                 row.key: row
                 for row in session.scalars(select(AppSetting)).all()
             }
+            # Fresh install (no database rows at all): new installs start on the V-041 recipe
+            # scoring. Existing installs keep what they run today: a saved value stays, and a
+            # missing scoring_version row written by an older version stays on baseline rather
+            # than switching silently. An explicit SCORING_VERSION (environment or bootstrap)
+            # always wins over the fresh-install default.
+            fresh_install = not existing_settings
+            scoring_explicit = "scoring_version" in getattr(
+                self.bootstrap_settings, "model_fields_set", set()
+            )
             for key in DB_MANAGED_SETTING_KEYS:
                 if key in existing_settings:
                     continue
+                value = getattr(self.bootstrap_settings, key)
+                if key == "scoring_version" and not scoring_explicit:
+                    value = "v041_recipe" if fresh_install else "baseline"
                 session.add(
                     AppSetting(
                         key=key,
-                        value=serialize_setting_value(getattr(self.bootstrap_settings, key)),
+                        value=serialize_setting_value(value),
                     )
                 )
 
