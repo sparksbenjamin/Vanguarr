@@ -16,6 +16,8 @@ class PlexClient(BaseAPIClient):
     service_name = "Plex"
     provider_key = "plex"
     provider_label = "Plex"
+    # Match the TMDb enrichment bound in VanguarrService._enrich_items_with_tmdb.
+    metadata_fetch_concurrency = 6
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(None)
@@ -212,10 +214,17 @@ class PlexClient(BaseAPIClient):
         if not rating_keys:
             return {}
 
-        tasks = [self._get_metadata_item(rating_key) for rating_key in sorted(rating_keys)]
+        sorted_keys = sorted(rating_keys)
+        semaphore = asyncio.Semaphore(self.metadata_fetch_concurrency)
+
+        async def fetch_metadata_item(rating_key: str) -> dict[str, Any]:
+            async with semaphore:
+                return await self._get_metadata_item(rating_key)
+
+        tasks = [fetch_metadata_item(rating_key) for rating_key in sorted_keys]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         metadata_map: dict[str, dict[str, Any]] = {}
-        for rating_key, result in zip(sorted(rating_keys), results):
+        for rating_key, result in zip(sorted_keys, results):
             if isinstance(result, Exception):
                 logger.warning("Plex metadata enrichment skipped rating_key=%s reason=%s", rating_key, result)
                 metadata_map[rating_key] = {}
