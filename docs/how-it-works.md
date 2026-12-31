@@ -142,6 +142,55 @@ snapshot and every Stremio catalog snapshot writes down which titles it showed t
 play is linked back to the showing. Recording this early matters because a list that was shown
 before recording started can never be reconstructed.
 
+## Library Facts
+
+Scoring compares titles by what they are made of, not just their genres: keywords, cast,
+directors, writers, creators, franchise and TMDb's own recommendation lists. Vanguarr fetches
+those TMDb facts for every library title in the background and keeps them in its local database,
+refreshed slowly (180 days, TMDb's caching limit) and paced so TMDb is not hammered. Titles that
+only carry an IMDb id are resolved to a TMDb id through TMDb's `/find` endpoint so every row
+shares the same title key. The cache is local only: nothing is committed or bundled, and when
+TMDb is not configured scoring falls back to the library's own genres and overviews.
+
+## Merged Viewing Record And Judge Export
+
+V-041 scores people from one merged viewing record per person. It combines the playback sessions
+from the viewing record (Playback Reporting history when the plugin is installed, active-session
+recordings otherwise) with Jellyfin's own played history, fetched in full through the same
+hardened paging the profiles use. A Jellyfin history row is dropped when a session for the same
+person and item already covers it (started within 24 hours of the row's `LastPlayedDate`);
+history plays without a session are kept so plays from before the plugin history still count.
+Jellyfin `Series` rows are ignored because episodes carry the plays. Phantom plays are dropped:
+Jellyfin reports Gelato titles without loaded episodes as `Played=true` with `PlayCount=0` and
+no `LastPlayedDate` (and no session), which is not a play - such rows never become events and
+never mark a title as watched, so those titles stay suggestable. The record carries every event
+with its tiny, autoplay and invalid flags, and first/last real starts per title.
+
+Per-user library access comes from Jellyfin's per-user item listing, which applies that user's
+library access, parental rating and blocked tags, so a child's list can never include titles the
+household watched on another profile. Vanguarr's own hard blocks (profile blocked titles and the
+global exclusion list) are supplied beside it.
+
+The judge export writes the whole package - library titles, merged viewing, household viewing,
+per-user access and TMDb facts - to `<DATA_DIR>/v041-judge-export.json` with
+`python -m app.core.v041_export`, for the offline day-by-day replay. The file stays local; nothing
+from the household is committed or bundled.
+
+## V-041 Fast Lists
+
+When the V-041 recipe is the active scoring version (`scoring_version = v041_recipe`), Vanguarr
+rebuilds each person's `Suggested For You` snapshot and Stremio catalog with a fast path that
+makes no model calls: the pure recipe scores the library titles from the merged viewing record,
+per-user library access, hard blocks and cached TMDb facts, and the lists fill by rank. The
+refresh runs daily and shortly after someone finishes something (the viewing-record sync notices
+a session that reached 90% of the title's runtime), because mood is worth catching while it is
+fresh.
+
+Every shown list (suggestions and Stremio catalogs) is recorded with the scoring version that
+produced it, and a counter shows how many started titles had been on a shown list before, so real
+use decides which scoring wins. While the recipe version is not active, the fast path does
+nothing and today's suggestion refresh keeps running unchanged.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

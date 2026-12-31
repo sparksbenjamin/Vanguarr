@@ -178,6 +178,30 @@ class BackgroundEngineRunner:
     async def launch_viewing_record_async(self) -> tuple[bool, str]:
         return self.launch_viewing_record(source="scheduler")
 
+    def launch_library_facts(self, *, source: str = "manual") -> tuple[bool, str]:
+        return self._launch(
+            engine_name="library_facts",
+            label="Library Facts",
+            target=None,
+            source=source,
+            job_factory=lambda: self.service.run_library_facts(trigger_source=source),
+        )
+
+    async def launch_library_facts_async(self) -> tuple[bool, str]:
+        return self.launch_library_facts(source="scheduler")
+
+    def launch_v041_lists(self, *, source: str = "manual") -> tuple[bool, str]:
+        return self._launch(
+            engine_name="v041_lists",
+            label="V-041 Lists",
+            target=None,
+            source=source,
+            job_factory=lambda: self.service.run_v041_lists(trigger=source),
+        )
+
+    async def launch_v041_lists_async(self) -> tuple[bool, str]:
+        return self.launch_v041_lists(source="scheduler")
+
     def is_running(self, engine_name: str) -> bool:
         task = self._tasks.get(engine_name)
         return bool(task and not task.done())

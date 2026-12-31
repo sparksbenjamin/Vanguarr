@@ -87,6 +87,8 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | `STREMIO_CATALOG_CRON` | `30 5 * * *` | Rebuilds the Stremio/Gelato catalog snapshots |
 | `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
 | `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync: Playback Reporting import or active-session recording, then the retention purge |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Background TMDb library-facts refresh (bounded number of due titles per run) |
+| `V041_LIST_REFRESH_CRON` | `0 6 * * *` | Daily V-041 fast list refresh (registered only while `SCORING_VERSION` is `v041_recipe`; no model calls) |
 
 `VIEWING_RECORD_ENABLED` (default `true`) and `VIEWING_RECORD_RETENTION_DAYS` (default `730`, `0` keeps every row) are described in [Viewing Record](#viewing-record) below.
 
@@ -206,6 +208,62 @@ or title. That feedback is recorded from the first sync because it cannot be reb
 
 Manual control: `POST /api/settings/viewing-record/run` starts a sync and
 `GET /api/settings/viewing-record/status` returns the snapshot counts and last run.
+
+## Library Facts
+
+V-041 scoring needs per-title TMDb facts for the whole library. A background job fetches and
+caches them in Vanguarr's local SQLite database (`library_facts`), in the consumed-data contract
+shape (`.fleet/briefs/V-041-interface.md` section 4): keywords (up to 12), genres, top 8 cast,
+directors, writers, creators, collection/franchise, TMDb recommendation lists (ordered same-type
+TMDb ids, first page, up to 20), vote count, vote average and overview.
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
+| `LIBRARY_FACTS_ENABLED` | `true` | Enables the background library-facts job |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Library-facts refresh schedule |
+
+* Only due titles are fetched: titles with no facts, facts older than 180 days (TMDb's caching
+  limit), and failed titles while attempts remain. Each run attempts a bounded number of titles
+  (300) and saves after every title, so a long first fill is resumable; three consecutive TMDb
+  transport failures pause the run instead of hammering TMDb.
+* Titles with only an IMDb id are resolved through TMDb `/find/{imdb_id}?external_source=imdb_id`
+  (first same-type result); the resolved TMDb id is written back to the library row so the title
+  key becomes `{media_type}:{tmdb_id}` everywhere. Unresolved titles are recorded as missing and
+  retried after 30 days.
+* Facts are cached locally only, never committed to the repository or bundled in the image, and
+  TMDb attribution applies (`This product uses the TMDb API but is not endorsed or certified by
+  TMDb.`). Without TMDb credentials nothing is fetched and scoring falls back to library genres
+  and overviews.
+* Manual control: `POST /api/settings/library-facts/run` starts a pass and
+  `GET /api/settings/library-facts/status` returns the counts (library titles, with facts,
+  missing, failed, due, without ids) and the last run.
+
+## Merged Viewing Record And Judge Export
+
+`app/core/viewing_merge.py` builds the V-041 merged viewing record (Playback Reporting sessions
+plus Jellyfin played history, deduplicated within 24 hours per user and item), the per-user
+library access set from Jellyfin's per-user item listing, the profile/global-exclusion blocks,
+and the recipe input for one person. `app/core/v041_export.py` writes the judge export for the
+offline replay:
+
+```bash
+python -m app.core.v041_export [--output PATH] [--no-history]
+```
+
+The default output is `<DATA_DIR>/v041-judge-export.json`; it stays local and is never committed
+or bundled. The shapes are fixed by `.fleet/briefs/V-041-interface.md`.
+
+## V-041 Fast List Refresh
+
+When `SCORING_VERSION` is `v041_recipe`, `app/core/v041_lists.py` rebuilds each person's
+Suggested For You snapshot and on-demand Stremio catalog from the merged viewing record, the
+library titles and the cached TMDb facts through the pure recipe - no model calls. It runs daily
+(`V041_LIST_REFRESH_CRON`) and right after a viewing-record sync sees someone finish a title
+(90% of the runtime). Every shown list is stored with its scoring version
+(`list_impressions.scoring_version`), and `GET /api/settings/v041-lists/status` returns the list
+feedback: how many started titles had been on a shown list before, plus the last run
+(`POST /api/settings/v041-lists/run` starts one). While the recipe version is not active the
+path does nothing.
 
 ## Runtime Data Layout
 

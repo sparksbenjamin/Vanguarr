@@ -23,7 +23,7 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
-from app.core import heart_requests, viewing_record
+from app.core import heart_requests, library_facts, v041_lists, viewing_merge, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
@@ -227,6 +227,96 @@ class VanguarrService:
         """Per-title and per-person viewing stats from the locally kept sessions."""
 
         return viewing_record.build_viewing_record(self, username)
+
+    async def run_library_facts(
+        self,
+        *,
+        trigger_source: str = "manual",
+        now: datetime | None = None,
+        limit: int | None = None,
+        sleep: Any = None,
+    ) -> dict[str, Any]:
+        """Run one background TMDb library-facts pass (fetch/refresh due titles)."""
+
+        return await library_facts.run_library_facts(
+            self,
+            trigger_source=trigger_source,
+            now=now,
+            limit=limit,
+            sleep=sleep,
+        )
+
+    def get_library_facts_snapshot(self) -> dict[str, Any]:
+        """Snapshot of the library-facts cache for the settings page and API."""
+
+        return library_facts.build_snapshot(self)
+
+    def get_tmdb_facts(self, title_keys: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        """Cached TMDb facts (contract section 4) for scoring/judge/export."""
+
+        return library_facts.load_tmdb_facts(self, title_keys)
+
+    async def get_merged_viewing(
+        self,
+        *,
+        now: datetime | None = None,
+        include_history: bool = True,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merged viewing record (contract section 3): sessions plus deduped Jellyfin history."""
+
+        return await viewing_merge.build_merged_viewing(
+            self,
+            now=now,
+            include_history=include_history,
+            diagnostics=diagnostics,
+        )
+
+    async def get_recipe_input(
+        self,
+        username: str,
+        *,
+        now: datetime | None = None,
+        include_history: bool = True,
+    ) -> dict[str, Any]:
+        """Contract section 5 input for one person (library, access, viewing, household, facts)."""
+
+        return await viewing_merge.build_recipe_input(
+            self,
+            username,
+            now=now,
+            include_history=include_history,
+        )
+
+    async def get_judge_export(self, *, now: datetime | None = None, include_history: bool = True) -> dict[str, Any]:
+        """Contract section 6 judge export (in-process)."""
+
+        from app.core.v041_export import build_judge_export
+
+        return await build_judge_export(self, now=now, include_history=include_history)
+
+    async def run_v041_lists(
+        self,
+        *,
+        trigger: str = "manual",
+        usernames: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Fast V-041 list refresh (recipe path, no model calls)."""
+
+        return await v041_lists.refresh_v041_lists(
+            self, trigger=trigger, usernames=usernames, now=now
+        )
+
+    def get_v041_lists_snapshot(self) -> dict[str, Any]:
+        """V-041 list refresh state and the shown-list feedback counter."""
+
+        return v041_lists.build_snapshot(self)
+
+    def get_list_feedback(self) -> dict[str, Any]:
+        """How many started titles had been on a shown list before."""
+
+        return v041_lists.build_list_feedback(self)
 
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()
@@ -433,6 +523,8 @@ class VanguarrService:
             "backtesting": "Backtesting",
             "heart_requests": "Heart to Seer",
             "viewing_record": "Viewing Record",
+            "library_facts": "Library Facts",
+            "v041_lists": "V-041 Lists",
         }
         normalized = str(engine or "").strip()
         return labels.get(normalized, normalized.replace("_", " ").title() or "System")
@@ -3388,7 +3480,12 @@ class VanguarrService:
             session.commit()
 
         try:
-            viewing_record.record_stremio_impressions(self, current_username, rows)
+            viewing_record.record_stremio_impressions(
+                self,
+                current_username,
+                rows,
+                scoring_version=str(getattr(self.settings, "scoring_version", "baseline") or "baseline"),
+            )
         except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
             logger.exception("Could not record Stremio impressions for %s", current_username)
 
@@ -4794,7 +4891,12 @@ class VanguarrService:
                 )
 
         try:
-            viewing_record.record_suggested_impressions(self, current_username, selected_candidates)
+            viewing_record.record_suggested_impressions(
+                self,
+                current_username,
+                selected_candidates,
+                scoring_version=str(getattr(self.settings, "scoring_version", "baseline") or "baseline"),
+            )
         except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
             logger.exception("Could not record suggestion impressions for %s", current_username)
         emit_progress(f"Completed suggestion refresh for {current_username}.", 5, "complete")

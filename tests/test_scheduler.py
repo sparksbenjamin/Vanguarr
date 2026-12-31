@@ -38,6 +38,10 @@ class FakeRunner:
         self.started.append("viewing_record")
         return True, "queued"
 
+    async def launch_library_facts_async(self) -> tuple[bool, str]:
+        self.started.append("library_facts")
+        return True, "queued"
+
 
 class FakeSettingsManager:
     def __init__(self, current: Settings) -> None:
@@ -86,6 +90,7 @@ def test_engine_scheduler_registers_toggles_reconfigures_and_shuts_down(tmp_path
             "stremio_catalog",
             "heart_requests",
             "viewing_record",
+            "library_facts",
         }
         internal = scheduler._scheduler
         internal_jobs = {job.id: job for job in internal.get_jobs()}
@@ -115,6 +120,7 @@ def test_engine_scheduler_registers_toggles_reconfigures_and_shuts_down(tmp_path
             "decision_engine",
             "heart_requests",
             "viewing_record",
+            "library_facts",
         }
         assert "hour='1'" in str(refreshed_jobs["profile_architect"].trigger)
         assert "minute='45'" in str(refreshed_jobs["profile_architect"].trigger)

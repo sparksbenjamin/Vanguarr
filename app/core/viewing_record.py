@@ -606,6 +606,26 @@ def _mark_autoplay(service: Any) -> int:
     return marked
 
 
+def _sessions_finished_since(service: Any, *, run_started_at: datetime) -> int:
+    """Sessions stored during this sync that reached at least 90% of the title runtime."""
+    finished = 0
+    with service.session_scope() as session:
+        rows = session.scalars(
+            select(PlaybackSession).where(
+                PlaybackSession.created_at >= run_started_at,
+                PlaybackSession.kind.in_(("movie", "episode")),
+                PlaybackSession.is_invalid.is_(False),
+                PlaybackSession.is_tiny.is_(False),
+                PlaybackSession.runtime_seconds.is_not(None),
+                PlaybackSession.runtime_seconds > 0,
+            )
+        )
+        for row in rows:
+            if row.runtime_seconds and row.duration_seconds >= FINISHED_SHARE * row.runtime_seconds:
+                finished += 1
+    return finished
+
+
 # ---------------------------------------------------------------------------
 # Retention purge
 
@@ -635,6 +655,7 @@ def record_list_impressions(
     entries: Iterable[dict[str, Any]],
     *,
     shown_at: datetime | None = None,
+    scoring_version: str = "",
 ) -> int:
     """Record that a list snapshot showed these titles to this person (first/last shown, ranks)."""
     cleaned_username = str(username or "").strip()
@@ -642,6 +663,7 @@ def record_list_impressions(
     if not cleaned_username or not cleaned_list_key:
         return 0
     shown = shown_at or datetime.utcnow()
+    version = str(scoring_version or "").strip()[:32]
     prepared: list[dict[str, Any]] = []
     for entry in entries or []:
         if not isinstance(entry, dict):
@@ -690,6 +712,7 @@ def record_list_impressions(
                     imdb_id=entry["imdb_id"],
                     first_shown_at=shown,
                     last_shown_at=shown,
+                    scoring_version=version,
                     times_shown=1,
                     last_rank=entry["rank"],
                     best_rank=entry["rank"],
@@ -708,11 +731,19 @@ def record_list_impressions(
                 if entry["imdb_id"] and not row.imdb_id:
                     row.imdb_id = entry["imdb_id"]
                 row.title = entry["title"]
+            if version:
+                row.scoring_version = version
             touched += 1
     return touched
 
 
-def record_suggested_impressions(service: Any, username: str, candidates: Sequence[dict[str, Any]]) -> int:
+def record_suggested_impressions(
+    service: Any,
+    username: str,
+    candidates: Sequence[dict[str, Any]],
+    *,
+    scoring_version: str = "",
+) -> int:
     """Record a Suggested For You snapshot as shown lists, split into movies and shows."""
     by_list: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for candidate in candidates or []:
@@ -735,11 +766,19 @@ def record_suggested_impressions(service: Any, username: str, candidates: Sequen
         )
     total = 0
     for list_key, entries in by_list.items():
-        total += record_list_impressions(service, username, list_key, entries)
+        total += record_list_impressions(
+            service, username, list_key, entries, scoring_version=scoring_version
+        )
     return total
 
 
-def record_stremio_impressions(service: Any, username: str, rows: Sequence[Any]) -> int:
+def record_stremio_impressions(
+    service: Any,
+    username: str,
+    rows: Sequence[Any],
+    *,
+    scoring_version: str = "",
+) -> int:
     """Record a Stremio catalog snapshot as shown lists, split into movies and shows."""
     by_list: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows or []:
@@ -762,7 +801,9 @@ def record_stremio_impressions(service: Any, username: str, rows: Sequence[Any])
         )
     total = 0
     for list_key, entries in by_list.items():
-        total += record_list_impressions(service, username, list_key, entries)
+        total += record_list_impressions(
+            service, username, list_key, entries, scoring_version=scoring_version
+        )
     return total
 
 
@@ -1118,6 +1159,7 @@ async def run_viewing_record(
         return {"status": "skipped", "summary": summary}
 
     current = now or datetime.utcnow()
+    started_wall = datetime.utcnow()
     tz = _timezone_of(settings)
     with service.session_scope() as session:
         task = service._start_task(session, ENGINE)
@@ -1164,6 +1206,20 @@ async def run_viewing_record(
             now=current,
             retention_days=int(getattr(settings, "viewing_record_retention_days", 0) or 0),
         )
+        finished_sessions = _sessions_finished_since(service, run_started_at=started_wall)
+        if finished_sessions:
+            # Someone finished something: refresh the V-041 lists now (fast, no model calls).
+            detail["finished_sessions"] = finished_sessions
+            try:
+                from app.core import v041_lists
+
+                refresh = await v041_lists.refresh_v041_lists(service, trigger="after_finish")
+                detail["list_refresh"] = {
+                    "status": refresh.get("status"),
+                    "summary": refresh.get("summary"),
+                }
+            except Exception:  # noqa: BLE001 - a list refresh must never fail the viewing sync
+                logger.exception("V-041 list refresh after a finished session failed")
 
         detail.update(
             {

@@ -617,3 +617,98 @@ class JellyfinClient(BaseAPIClient):
         if not isinstance(items, list):
             return []
         return [item for item in items if isinstance(item, dict)]
+
+    async def get_played_history_full(self, user_id: str) -> list[dict[str, Any]]:
+        """Every played Movie/Episode row for one user, without enrichment (V-041 merged record).
+
+        Same V-038 paging hardening as get_playback_history (smaller retry page on timeout, never
+        return a partial list as complete) but with no history limit and no metadata enrichment.
+        Jellyfin Series-level rows are not requested: episodes carry the plays.
+        """
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to query playback history.")
+
+        page_size = self.history_page_size
+        start_index = 0
+        items: list[dict[str, Any]] = []
+        total_record_count = 0
+
+        while True:
+            params: dict[str, Any] = {
+                "userId": user_id,
+                "limit": page_size,
+                "startIndex": start_index,
+                "recursive": "true",
+                "includeItemTypes": "Movie,Episode",
+                "collapseBoxSetItems": "false",
+                "filters": "IsPlayed",
+                "sortBy": "DatePlayed",
+                "sortOrder": "Descending",
+                "fields": "UserData,SeriesName,SeriesId",
+            }
+            try:
+                payload = await self._request_history_page(params)
+            except ExternalServiceError as exc:
+                if not self._is_timeout_error(exc):
+                    raise
+                retry_size = min(self.history_retry_page_size, max(1, page_size // 2))
+                if retry_size >= page_size:
+                    retry_size = max(1, page_size - 1)
+                page_size = retry_size
+                params["limit"] = page_size
+                payload = await self._request_history_page(params)
+
+            batch = payload.get("Items", []) if isinstance(payload, dict) else []
+            items.extend(batch)
+            total_record_count = int(payload.get("TotalRecordCount") or 0) if isinstance(payload, dict) else 0
+            if not batch:
+                if total_record_count and len(items) < total_record_count:
+                    raise ExternalServiceError(
+                        "Jellyfin playback history ended before TotalRecordCount "
+                        f"({len(items)} of {total_record_count})."
+                    )
+                break
+            start_index += len(batch)
+            if total_record_count:
+                if len(items) >= total_record_count:
+                    break
+                continue
+            if len(batch) < page_size:
+                break
+        return items
+
+    async def get_user_library_item_ids(self, user_id: str) -> list[str]:
+        """Item ids of the Movies and Series this Jellyfin user may see (their policy applies)."""
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to read a user's library access.")
+
+        item_ids: list[str] = []
+        start_index = 0
+        page_size = 500
+        while True:
+            payload = await self._request(
+                "GET",
+                "/Items",
+                params={
+                    "userId": user_id,
+                    "limit": page_size,
+                    "startIndex": start_index,
+                    "recursive": "true",
+                    "includeItemTypes": "Movie,Series",
+                    "collapseBoxSetItems": "false",
+                },
+                timeout=30.0,
+            )
+            batch = payload.get("Items", []) if isinstance(payload, dict) else []
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if isinstance(item, dict) and item.get("Id"):
+                    item_ids.append(str(item["Id"]).strip())
+            total = int(payload.get("TotalRecordCount") or 0) if isinstance(payload, dict) else 0
+            start_index += len(batch)
+            if (total and start_index >= total) or len(batch) < page_size:
+                break
+        return item_ids

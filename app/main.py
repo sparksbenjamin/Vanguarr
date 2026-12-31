@@ -74,6 +74,11 @@ SECTION_DESCRIPTIONS: dict[str, str] = {
         "Reporting plugin when it is installed, or recorded from Jellyfin's active sessions "
         "otherwise. Raw rows stay in Vanguarr's own database and expire after the retention window."
     ),
+    "Library Facts": (
+        "Background TMDb facts for the whole library (keywords, credits, collection, "
+        "recommendation lists) cached in Vanguarr's local database and refreshed slowly. "
+        "Fetched from TMDb only while this switch is on and TMDb is configured."
+    ),
 }
 
 
@@ -662,6 +667,9 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
     viewing_record_snapshot = None
     if settings_page_def.slug == "viewing-record":
         viewing_record_snapshot = request.app.state.vanguarr.get_viewing_record_snapshot()
+    library_facts_snapshot = None
+    if settings_page_def.slug == "library-facts":
+        library_facts_snapshot = request.app.state.vanguarr.get_library_facts_snapshot()
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
@@ -679,6 +687,7 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
             "library_sync_snapshot": library_sync_snapshot,
             "request_status_sync_snapshot": request_status_sync_snapshot,
             "viewing_record_snapshot": viewing_record_snapshot,
+            "library_facts_snapshot": library_facts_snapshot,
         },
     )
 
@@ -855,6 +864,57 @@ async def run_viewing_record_now(request: Request) -> JSONResponse:
 @app.get("/api/settings/viewing-record/status")
 async def viewing_record_status(request: Request) -> JSONResponse:
     snapshot = request.app.state.vanguarr.get_viewing_record_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
+        }
+    )
+
+
+@app.post("/api/settings/library-facts/run")
+async def run_library_facts_now(request: Request) -> JSONResponse:
+    settings = current_settings(request.app, force=True)
+    if not settings.library_facts_enabled:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "detail": "Turn Library Facts on and save the Library Facts settings before running it.",
+            },
+        )
+    started, message = request.app.state.background_runner.launch_library_facts()
+    return JSONResponse(
+        {
+            "ok": True,
+            "started": started,
+            "detail": message,
+        }
+    )
+
+
+@app.get("/api/settings/library-facts/status")
+async def library_facts_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_library_facts_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
+        }
+    )
+
+
+@app.post("/api/settings/v041-lists/run")
+async def run_v041_lists_now(request: Request) -> JSONResponse:
+    started, message = request.app.state.background_runner.launch_v041_lists()
+    return JSONResponse({"ok": True, "started": started, "detail": message})
+
+
+@app.get("/api/settings/v041-lists/status")
+async def v041_lists_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_v041_lists_snapshot()
     return JSONResponse(
         {
             "ok": True,
