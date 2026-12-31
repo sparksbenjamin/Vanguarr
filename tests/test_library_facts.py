@@ -566,12 +566,12 @@ def test_tmdb_client_facts_payload_and_imdb_find_shapes() -> None:
         payload = asyncio.run(client.get_facts_payload("movie", 603))
         assert payload["id"] == 603
         assert calls[-1][0:2] == ("GET", "/movie/603")
-        assert calls[-1][2]["append_to_response"] == "keywords,credits,recommendations"
+        assert calls[-1][2]["append_to_response"] == "keywords,credits,recommendations,release_dates"
         assert calls[-1][2]["language"] == "en-US"
         assert calls[-1][2]["api_key"] == "test-key"
 
         asyncio.run(client.get_facts_payload("tv", 1396))
-        assert calls[-1][2]["append_to_response"] == "keywords,aggregate_credits,recommendations"
+        assert calls[-1][2]["append_to_response"] == "keywords,aggregate_credits,recommendations,content_ratings"
 
         assert asyncio.run(client.find_tmdb_id_by_imdb("tt0133093", "movie")) == 603
         assert calls[-1][0:2] == ("GET", "/find/tt0133093")

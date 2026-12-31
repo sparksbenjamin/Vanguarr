@@ -376,7 +376,14 @@ async def build_library_access(
     diagnostics: dict[str, Any] | None = None,
     client: Any = None,
 ) -> dict[str, list[str] | None]:
-    """Allowed title keys per user from Jellyfin's per-user item listing (None when unreadable)."""
+    """Allowed title keys per user from Jellyfin's per-user item listing + policy limit.
+
+    None means "no Jellyfin configured: everything allowed"; an account is never None when a
+    Jellyfin server is configured and its policy or access could not be read - it fails closed
+    with an empty list.
+    """
+    from app.core import parental
+
     settings = _settings_of(service)
     diag = diagnostics if diagnostics is not None else {}
     with service.session_scope() as session:
@@ -394,30 +401,51 @@ async def build_library_access(
         user_rows = await jf_client.list_users()
     except (ClientConfigError, ExternalServiceError) as exc:
         diag.setdefault("access_errors", []).append(f"users: {str(exc)[:160]}")
-        return {name: None for name in names}
-    user_ids = {
-        str(entry.get("Name") or "").strip(): normalize_item_id(entry.get("Id"))
+        # Fail closed: without the users and their policies nobody is known to be unlimited.
+        return {name: [] for name in names}
+    entries = {
+        str(entry.get("Name") or "").strip(): entry
         for entry in user_rows
         if isinstance(entry, dict) and str(entry.get("Name") or "").strip()
     }
     access: dict[str, list[str] | None] = {}
+    rating_index: dict[str, int | None] | None = None
+    server_country: str | None = None
     for name in names:
-        user_id = user_ids.get(name)
+        entry = entries.get(name)
+        user_id = normalize_item_id(entry.get("Id")) if entry is not None else ""
         if not user_id:
-            access[name] = None
+            diag.setdefault("access_errors", []).append(f"{name}: no Jellyfin user")
+            access[name] = []
+            continue
+        limit = await parental.resolve_user_limit(jf_client, entry or {})
+        if limit is None:
+            diag.setdefault("parental_policy_errors", []).append(name)
+            access[name] = []
             continue
         try:
             item_ids = await jf_client.get_user_library_item_ids(user_id)
         except (ClientConfigError, ExternalServiceError) as exc:
             diag.setdefault("access_errors", []).append(f"{name}: {str(exc)[:160]}")
-            access[name] = None
+            access[name] = []
             continue
         keys: set[str] = set()
         for item_id in item_ids:
             title_key = library.title_key_for_item(item_id)
             if title_key:
                 keys.add(title_key)
-        access[name] = sorted(keys)
+        if limit.get("limited"):
+            if server_country is None:
+                server_country = await parental.server_country_code(jf_client)
+            if rating_index is None:
+                rating_index = parental.library_title_rating_index(service, server_country)
+            kept = parental.filter_allowed_keys(keys, limit, rating_index)
+            blocked = len(keys) - len(kept)
+            if blocked:
+                diag.setdefault("parental_blocked", {})[name] = blocked
+            access[name] = kept
+        else:
+            access[name] = sorted(keys)
     return access
 
 

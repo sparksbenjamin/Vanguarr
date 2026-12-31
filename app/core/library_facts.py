@@ -207,6 +207,8 @@ def normalize_tmdb_facts(
 
     overview = str(item.get("overview") or "").strip() or str(fallback_overview or "").strip()
 
+    certifications = _extract_certifications(kind, item)
+
     return {
         "schema": FACTS_SCHEMA,
         "title_key": v041_title_key(kind, tmdb_id),
@@ -224,7 +226,46 @@ def normalize_tmdb_facts(
         "vote_count": vote_count,
         "vote_average": vote_average,
         "overview": overview,
+        "certifications": certifications,
     }
+
+
+def _extract_certifications(kind: str, item: dict[str, Any]) -> dict[str, str]:
+    """TMDb age certification per country (upper-case code -> rating string).
+
+    Movies come from release_dates (first non-empty certification per country), shows from
+    content_ratings. Stored with the facts so parental limits can rate titles Jellyfin has
+    no OfficialRating for.
+    """
+    certifications: dict[str, str] = {}
+    if kind == "movie":
+        block = item.get("release_dates")
+        results = block.get("results") if isinstance(block, dict) else None
+        for entry in results if isinstance(results, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            country = str(entry.get("iso_3166_1") or "").strip().upper()
+            if not country or country in certifications:
+                continue
+            releases = entry.get("release_dates") if isinstance(entry.get("release_dates"), list) else []
+            for release in releases:
+                if not isinstance(release, dict):
+                    continue
+                rating = str(release.get("certification") or "").strip()
+                if rating:
+                    certifications[country] = rating
+                    break
+    else:
+        block = item.get("content_ratings")
+        results = block.get("results") if isinstance(block, dict) else None
+        for entry in results if isinstance(results, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            country = str(entry.get("iso_3166_1") or "").strip().upper()
+            rating = str(entry.get("rating") or "").strip()
+            if country and rating and country not in certifications:
+                certifications[country] = rating
+    return certifications
 
 
 # ---------------------------------------------------------------------------
@@ -353,9 +394,20 @@ def collect_library_titles(session: Session) -> list[dict[str, Any]]:
 # Due computation + background fetch
 
 
+def _facts_need_certifications_refresh(fact: LibraryFact) -> bool:
+    """Facts stored before certifications were requested refresh once."""
+    try:
+        payload = json.loads(fact.facts_json or "{}")
+    except (TypeError, ValueError):
+        return True
+    return not (isinstance(payload, dict) and "certifications" in payload)
+
+
 def _due_title(t: dict[str, Any], fact: LibraryFact | None, now: datetime) -> bool:
     if fact is not None:
         if fact.status == "ok":
+            if _facts_need_certifications_refresh(fact):
+                return True
             return fact.refresh_after is None or fact.refresh_after <= now
         if fact.status == "missing":
             return fact.refresh_after is None or fact.refresh_after <= now

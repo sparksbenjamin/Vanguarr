@@ -33,7 +33,7 @@ SERIES_OWNED = "cccccccc-cccc-cccc-cccc-cccccccccccc"
 
 class FakeJellyfin:
     def __init__(self) -> None:
-        self.users = [{"Id": ALICE_ID, "Name": "alice"}, {"Id": BOB_ID, "Name": "bob"}]
+        self.users = [{"Id": ALICE_ID, "Name": "alice", "Policy": {}}, {"Id": BOB_ID, "Name": "bob", "Policy": {}}]
         self.user_items: dict[str, list[str]] = {ALICE_ID: [], BOB_ID: []}
         self.history: dict[str, list[dict]] = {ALICE_ID: [], BOB_ID: []}
         self.items: dict[str, dict] = {}
@@ -141,7 +141,7 @@ class Harness:
                         tmdb_id=row.tmdb_id,
                         imdb_id=row.imdb_id or "",
                         status="ok",
-                        facts_json="{}",
+                        facts_json=json.dumps({"certifications": {}}),
                         fetched_at=now,
                         refresh_after=datetime(2099, 1, 1, 0, 0, 0),
                     )

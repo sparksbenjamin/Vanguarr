@@ -87,7 +87,7 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | `STREMIO_CATALOG_CRON` | `30 5 * * *` | Rebuilds the Stremio/Gelato catalog snapshots |
 | `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
 | `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync: Playback Reporting import or active-session recording, then the retention purge |
-| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Background TMDb library-facts refresh (bounded number of due titles per run) |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Background TMDb library-facts refresh (runs to completion for all due titles) |
 | `V041_LIST_REFRESH_CRON` | `0 6 * * *` | Daily V-041 fast list refresh (registered only while `SCORING_VERSION` is `v041_recipe`; no model calls) |
 
 `VIEWING_RECORD_ENABLED` (default `true`) and `VIEWING_RECORD_RETENTION_DAYS` (default `730`, `0` keeps every row) are described in [Viewing Record](#viewing-record) below.
@@ -215,7 +215,9 @@ V-041 scoring needs per-title TMDb facts for the whole library. A background job
 caches them in Vanguarr's local SQLite database (`library_facts`), in the consumed-data contract
 shape (`.fleet/briefs/V-041-interface.md` section 4): keywords (up to 12), genres, top 8 cast,
 directors, writers, creators, collection/franchise, TMDb recommendation lists (ordered same-type
-TMDb ids, first page, up to 20), vote count, vote average and overview.
+TMDb ids, first page, up to 20), vote count, vote average, overview, and the title's TMDb age
+certifications (movies from `release_dates`, shows from `content_ratings`; a country-code ->
+rating map such as `{"US": "R", "DE": "FSK 16"}`).
 
 | Variable | Default | What it controls |
 | --- | --- | --- |
@@ -223,9 +225,11 @@ TMDb ids, first page, up to 20), vote count, vote average and overview.
 | `LIBRARY_FACTS_CRON` | `45 2 * * *` | Library-facts refresh schedule |
 
 * Only due titles are fetched: titles with no facts, facts older than 180 days (TMDb's caching
-  limit), and failed titles while attempts remain. Each run attempts a bounded number of titles
-  (300) and saves after every title, so a long first fill is resumable; three consecutive TMDb
-  transport failures pause the run instead of hammering TMDb.
+  limit), facts stored before certifications were requested (once), and failed titles while
+  attempts remain. A run fetches every due title to completion in one paced background pass
+  (0.1 s between titles) and saves after each title, so it is resumable if interrupted; after
+  the first fill, daily runs only see newly due titles. Three consecutive TMDb transport
+  failures pause the run instead of hammering TMDb.
 * Titles with only an IMDb id are resolved through TMDb `/find/{imdb_id}?external_source=imdb_id`
   (first same-type result); the resolved TMDb id is written back to the library row so the title
   key becomes `{media_type}:{tmdb_id}` everywhere. Unresolved titles are recorded as missing and
@@ -271,6 +275,47 @@ lists in place and the settings page shows a "V-041 First Fill In Progress" note
 remaining counts. Item details backfill to completion in one paced background pass (batches of
 50, saved per batch), so upcoming episodes join their show instead of appearing as their own
 title; an episode whose show cannot be identified is never emitted as a title.
+
+## Parental Limits For Limited Accounts
+
+An account with a Jellyfin parental limit must never be suggested a title above its limit, and
+never one whose rating is unknown. This applies to both scoring versions (today's lists and
+the V-041 recipe), the Stremio catalogs and the V-041 starter lists.
+
+* The limit comes from the account's Jellyfin user policy (`GET /Users` policy fields, falling
+  back to `GET /Users/{userId}`): `MaxParentalRating` (age score), `MaxParentalSubRating`
+  (sub score) and `BlockUnratedItems` (unrated item types; `Movie` / `Series` count as a
+  limit). Nothing is configured per household.
+* A title's rating is the library item's Jellyfin `OfficialRating` first, else the TMDb
+  certification stored with its facts - `US` first, then the server's country from Jellyfin's
+  `UICulture` region (`GET /System/Configuration`, e.g. `en-US` -> `US`).
+* Ratings map to ages through one table (Jellyfin's own US age numbers plus common foreign
+  systems; bare numbers are ages):
+
+  | System | Ratings -> age |
+  | --- | --- |
+  | US movie | G 0, PG 10, PG-13 13, R 17, NC-17 18 (Approved 0, X 18) |
+  | US TV | TV-Y 0, TV-Y7 7, TV-G 0, TV-PG 10, TV-14 14, TV-MA 18 |
+  | GB | U 0, 12/12A 12, 15 15, 18/R18 18 |
+  | DE | FSK 0 0, FSK 6 6, FSK 12 12, FSK 16 16, FSK 18 18 |
+  | FR | TP 0, -10 10, -12 12, -16 16, -18 18 |
+  | AU | G 0, PG 10, M/MA15+ 15, R18+/X18+ 18 |
+  | CA | G/E/C 0, C8 8, PG 10, 14A 14, 18A/R/A 18 |
+  | JP | G 0, PG12 12, R15+ 15, R18+ 18 |
+  | IT / ES / NL / SE / BR | T/APTA/AL/BTL/L 0, VM14 14, VM18 18, ages 6-19 as themselves |
+
+  `NR`, `Not Rated`, `Unrated`, `N/A`, `Unknown` and empty strings are not in the table: they
+  are "no usable rating".
+* Comparison mirrors Jellyfin's `BuildMaxParentalRatingFilter`: a rated title is within the
+  limit when its age is below the limit, or equal to it with a sub score (0 when unknown)
+  within the limit's sub score.
+* Fail closed: for an account with a limit, a title with no usable rating from either source
+  is never suggested (Jellyfin itself shows unrated items to limited accounts unless
+  `BlockUnratedItems` lists their type, so the per-user listing cannot be trusted for this).
+  A policy that cannot be read (user missing, request failed, malformed) gives that account
+  no titles at all. A limit carrying only a sub score cannot be compared and also allows
+  nothing.
+* Unlimited accounts (no score limit and no Movie/Series unrated block) are unaffected.
 
 ## Runtime Data Layout
 

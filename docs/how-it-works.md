@@ -191,6 +191,13 @@ produced it, and a counter shows how many started titles had been on a shown lis
 use decides which scoring wins. While the recipe version is not active, the fast path does
 nothing and today's suggestion refresh keeps running unchanged.
 
+Parental limits are enforced before any list is built: for a limited Jellyfin account, titles
+above its limit or without a usable rating (library `OfficialRating`, else the TMDb
+certification stored with the facts) are dropped from the V-041 allowed keys and from today's
+candidate shortlist - which also feeds the Stremio catalogs - and starter lists use the same
+keys. An unreadable policy fails closed: the account gets no titles until the policy can be
+read again.
+
 After an upgrade the first fill runs to completion in one paced background pass (TMDb facts for
 every library title, Jellyfin item details for every session) instead of dripping out over days,
 and the lists are held on today's scoring until it is complete - the settings page shows the

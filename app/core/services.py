@@ -82,6 +82,7 @@ class VanguarrService:
         "PremiereDate",
         "DateCreated",
         "Path",
+        "OfficialRating",
     )
 
     def __init__(
@@ -8237,6 +8238,14 @@ class VanguarrService:
             filtered_candidates,
             limit=self.settings.tmdb_candidate_enrichment_limit,
         )
+        filtered_candidates, parental_blocked = await self._filter_candidates_for_parental_limit(
+            current_username,
+            user,
+            filtered_candidates,
+        )
+        if parental_blocked:
+            skipped += parental_blocked
+            skip_reasons["parental_rating"] += parental_blocked
         if scoring_version == "baseline":
             filtered_candidates = self._rank_candidate_pool(
                 filtered_candidates,
@@ -8264,6 +8273,21 @@ class VanguarrService:
             "skip_reasons": dict(skip_reasons),
             "persisted_profile": should_persist,
         }
+
+    async def _filter_candidates_for_parental_limit(
+        self,
+        username: str,
+        user: dict[str, Any],
+        candidates: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Apply the account's Jellyfin parental limit to today's candidate shortlist."""
+        from app.core import parental
+
+        try:
+            return await parental.filter_legacy_candidates(self, user, candidates)
+        except Exception:  # noqa: BLE001 - anything unexpected fails closed
+            logger.exception("Parental filtering failed for %s; withholding suggestions.", username)
+            return [], len(candidates)
 
     def _load_peer_profile_payloads(
         self,

@@ -1779,7 +1779,7 @@ def test_run_profile_architect_resolves_tv_seeds_before_tmdb_enrichment(tmp_path
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return [
@@ -1863,7 +1863,7 @@ def test_run_profile_architect_progress_matches_layered_rebuild_flow(tmp_path) -
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -2434,7 +2434,7 @@ def test_run_decision_engine_does_not_mark_noop_tv_request_as_requested(tmp_path
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -2540,7 +2540,7 @@ def test_run_decision_engine_tracks_existing_seer_request_without_recreating_it(
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -2645,7 +2645,7 @@ def test_run_decision_engine_only_processes_enabled_profiles(tmp_path) -> None:
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
             return [
-                {"Id": "user-1", "Name": "alice"},
+                {"Id": "user-1", "Name": "alice", "Policy": {}},
                 {"Id": "user-2", "Name": "bob"},
             ]
 
@@ -2832,7 +2832,7 @@ def test_prepare_decision_candidates_skips_global_requests_and_exact_favorites(t
 
     prepared = asyncio.run(
         service._prepare_decision_candidates_for_user(
-            {"Id": "user-1", "Name": "alice"},
+            {"Id": "user-1", "Name": "alice", "Policy": {}},
             shortlist_limit=5,
         )
     )
@@ -2860,7 +2860,7 @@ def test_build_backtest_report_replays_watch_history_hits(tmp_path) -> None:
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict[str, str]]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict]:
             assert user_id == "user-1"
@@ -3038,7 +3038,7 @@ def test_run_profile_architect_writes_operation_log(tmp_path) -> None:
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -3394,7 +3394,7 @@ def test_preview_decision_candidates_returns_review_cards(tmp_path) -> None:
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return [
@@ -3810,7 +3810,7 @@ def test_all_user_decision_engine_merges_mid_run_linked_request_into_context(tmp
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict[str, str]]:
-            return [{"Id": "user-1", "Name": "alice"}, {"Id": "user-2", "Name": "bob"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}, {"Id": "user-2", "Name": "bob"}]
 
         async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict]:
             return []

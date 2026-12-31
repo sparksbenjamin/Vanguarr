@@ -26,7 +26,7 @@ EP_ITEM_NOSESSION = "dddddddd-dddd-dddd-dddd-ddddddddddd2"
 
 class FakeJellyfin:
     def __init__(self) -> None:
-        self.users = [{"Id": ALICE_ID, "Name": "alice"}, {"Id": BOB_ID, "Name": "bob"}]
+        self.users = [{"Id": ALICE_ID, "Name": "alice", "Policy": {}}, {"Id": BOB_ID, "Name": "bob", "Policy": {}}]
         self.history: dict[str, list[dict]] = {ALICE_ID: [], BOB_ID: []}
         self.user_items: dict[str, list[str]] = {ALICE_ID: [], BOB_ID: []}
         self.fail_history: set[str] = set()
@@ -179,6 +179,7 @@ class Harness:
                             "vote_count": 10,
                             "vote_average": 7.0,
                             "overview": "",
+                            "certifications": {},
                         }
                     ),
                 )
@@ -565,7 +566,7 @@ def test_unresolved_episodes_never_become_their_own_title(tmp_path) -> None:
 # Library access, hard blocks, recipe input, judge export
 
 
-def test_library_access_is_per_user_and_null_when_unreadable(tmp_path) -> None:
+def test_library_access_is_per_user_and_fails_closed_when_unreadable(tmp_path) -> None:
     harness = Harness(tmp_path)
     harness.add_library_item(MOVIE_ITEM, title="The Matrix", tmdb_id=603)
     harness.add_library_item(MOVIE_OTHER, title="Heat", tmdb_id=949)
@@ -576,18 +577,18 @@ def test_library_access_is_per_user_and_null_when_unreadable(tmp_path) -> None:
     access = harness.access(["alice", "bob", "carol"])
     assert access["alice"] == ["movie:603", "tv:1396"]
     assert access["bob"] == ["movie:603"]
-    assert access["carol"] is None  # no Jellyfin user with that name
+    assert access["carol"] == []  # no Jellyfin user: policy unreadable, fail closed
 
     harness.jf.fail_access.add(BOB_ID)
     diagnostics: dict = {}
     access = asyncio.run(
         viewing_merge.build_library_access(harness.service, ["bob"], diagnostics=diagnostics)
     )
-    assert access["bob"] is None
+    assert access["bob"] == []
     assert diagnostics["access_errors"]
 
     harness.jf.fail_users = True
-    assert harness.access(["alice"]) == {"alice": None}
+    assert harness.access(["alice"]) == {"alice": []}
 
 
 def test_blocked_title_keys_cover_profile_blocks_and_global_exclusions(tmp_path) -> None:

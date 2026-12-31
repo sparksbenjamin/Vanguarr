@@ -139,8 +139,8 @@ class TMDbClient(BaseAPIClient):
         if not self.enabled:
             return {}
         append_parts = {
-            "movie": "keywords,credits,recommendations",
-            "tv": "keywords,aggregate_credits,recommendations",
+            "movie": "keywords,credits,recommendations,release_dates",
+            "tv": "keywords,aggregate_credits,recommendations,content_ratings",
         }.get(media_type)
         if not append_parts:
             return {}

@@ -376,7 +376,7 @@ class JellyfinClient(BaseAPIClient):
                 "sortBy": "SortName",
                 "sortOrder": "Ascending",
                 "fields": (
-                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate,DateCreated,Path"
+                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate,DateCreated,Path,OfficialRating"
                 ),
             }
             if user_id:
@@ -677,6 +677,27 @@ class JellyfinClient(BaseAPIClient):
             if len(batch) < page_size:
                 break
         return items
+
+    async def get_user_policy(self, user_id: str) -> dict[str, Any] | None:
+        """The Jellyfin user policy for one account (MaxParentalRating and friends)."""
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to read a user policy.")
+        payload = await self._request("GET", f"/Users/{user_id}")
+        policy = payload.get("Policy") if isinstance(payload, dict) else None
+        return policy if isinstance(policy, dict) else None
+
+    async def get_server_country_code(self) -> str:
+        """Server country from Jellyfin's server configuration UICulture (e.g. en-US -> US)."""
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to read server configuration.")
+        payload = await self._request("GET", "/System/Configuration")
+        culture = str(payload.get("UICulture") or "") if isinstance(payload, dict) else ""
+        parts = [part for part in culture.replace("_", "-").split("-") if part]
+        if len(parts) >= 2:
+            return parts[-1].strip().upper()
+        return ""
 
     async def get_user_library_item_ids(self, user_id: str) -> list[str]:
         """Item ids of the Movies and Series this Jellyfin user may see (their policy applies)."""
