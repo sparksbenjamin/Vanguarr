@@ -10,6 +10,10 @@ from app.api.base import ClientConfigError, ConnectionCheck, ExternalServiceErro
 from app.core.settings import LLMProviderSettings, Settings
 
 
+PROVIDER_CONNECTION_MAX_TOKENS = 256
+PROVIDER_CONNECTION_TIMEOUT_SECONDS = 30
+
+
 class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -145,6 +149,26 @@ class LLMClient:
         temperature: float | None,
         timeout_seconds: int | None,
     ) -> str:
+        text, _finish_reason = await self._generate_completion_with_provider(
+            settings=settings,
+            provider=provider,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            timeout_seconds=timeout_seconds,
+        )
+        return text
+
+    async def _generate_completion_with_provider(
+        self,
+        *,
+        settings: Settings,
+        provider: LLMProviderSettings,
+        messages: list[dict[str, Any]],
+        max_tokens: int | None,
+        temperature: float | None,
+        timeout_seconds: int | None,
+    ) -> tuple[str, str]:
         self._validate_provider_config(settings, provider)
         kwargs = self._build_completion_kwargs(
             settings=settings,
@@ -157,7 +181,7 @@ class LLMClient:
             response = await acompletion(messages=messages, **kwargs)
         except Exception as exc:  # pragma: no cover - upstream exceptions vary by provider
             raise ExternalServiceError(f"LLM request failed via {provider.name}: {exc}") from exc
-        return self._extract_text(response)
+        return self._extract_text(response), self._extract_finish_reason(response)
 
     def _validate_provider_config(self, settings: Settings, provider: LLMProviderSettings) -> None:
         provider_name = provider.provider.lower()
@@ -260,20 +284,24 @@ class LLMClient:
                 },
             )
 
-        reply = await self._generate_messages_with_provider(
+        reply, finish_reason = await self._generate_completion_with_provider(
             settings=settings,
             provider=provider,
             messages=[
                 {"role": "system", "content": "You are a health check. Reply with OK."},
                 {"role": "user", "content": "Respond with OK."},
             ],
-            max_tokens=8,
+            max_tokens=PROVIDER_CONNECTION_MAX_TOKENS,
             temperature=0,
-            timeout_seconds=min(self._effective_timeout_seconds(settings, provider), 8),
+            timeout_seconds=min(
+                self._effective_timeout_seconds(settings, provider),
+                PROVIDER_CONNECTION_TIMEOUT_SECONDS,
+            ),
         )
+        responded = "OK" in reply.upper() or (not reply and finish_reason == "length")
         return ConnectionCheck(
             service="LLM",
-            ok="OK" in reply.upper(),
+            ok=responded,
             detail=f"{provider.name} responded for model {provider.model}.",
             meta={
                 "provider": provider.provider,
@@ -356,6 +384,9 @@ class LLMClient:
         message = choices[0].get("message") if isinstance(choices[0], dict) else choices[0].message
         content = message.get("content") if isinstance(message, dict) else message.content
 
+        if content is None:
+            return ""
+
         if isinstance(content, str):
             return content.strip()
 
@@ -371,6 +402,15 @@ class LLMClient:
             return "\n".join(parts).strip()
 
         return str(content).strip()
+
+    @staticmethod
+    def _extract_finish_reason(response: Any) -> str:
+        choices = getattr(response, "choices", None) or response.get("choices", [])
+        if not choices:
+            return ""
+        choice = choices[0]
+        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else getattr(choice, "finish_reason", None)
+        return str(finish_reason or "").strip().lower()
 
     @staticmethod
     def _extract_json_object(raw_text: str) -> dict[str, Any]:

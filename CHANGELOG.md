@@ -16,6 +16,7 @@ All notable changes to Vanguarr are tracked here.
 * Library Sync no longer rewrites every library row on every run; unchanged rows get a single bulk `last_seen_at` refresh, making no-change syncs much lighter.
 * Bounded Plex history metadata fetches to 6 concurrent requests, matching TMDb enrichment, so long Plex histories no longer send hundreds of simultaneous requests to the Plex server.
 * Fixed Suggested For You snapshots returning only one media type for users whose format preference leaned toward series or movies; the suggestion snapshot now keeps at least one eligible movie and one eligible series when both exist in the candidate pool, while single-type pools and Decision Engine scoring are unchanged.
+* Fixed the provider connection test and LLM health card reporting working reasoning models as down; the health probe now uses a 256-token budget and 30-second cap and accepts an empty reply with `finish_reason=length` as a successful connection.
 
 ## [0.2.2] - 2026-04-14
 
