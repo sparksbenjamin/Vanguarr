@@ -428,7 +428,7 @@
               {% if heart_settings.get("baseline_at") %}Baseline recorded {{ heart_settings.get("baseline_at") }} ({{ heart_settings.get("baseline_item_ids", [])|length }} heart(s)).{% endif %}
             </p>
             <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <p class="text-sm leading-6 text-[var(--text-soft)]">On-Demand Libraries in Settings decides which Jellyfin libraries count as on demand.</p>
+              <p class="text-sm leading-6 text-[var(--text-soft)]">Remote (Gelato) titles count as on demand automatically. On-Demand Libraries in Settings is optional, for on-demand libraries stored as ordinary files.</p>
               <button class="button button-primary sm:min-w-[180px]" type="submit">Save Heart Requests</button>
             </div>
           </form>

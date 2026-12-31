@@ -29,7 +29,7 @@ Everything else can live in the runtime settings store after first boot.
 | Variable | Required | Notes |
 | --- | --- | --- |
 | `MEDIA_SERVER_PROVIDER` | Yes | `jellyfin` or `plex` |
-| `ON_DEMAND_LIBRARIES` | No | Comma-separated Jellyfin library names that hold on-demand (Gelato) copies. Blank means no library is on demand, so heart-to-Seer requests nothing. The names are matched against the folders Jellyfin reports at library sync time; item paths are compared with those folders' locations |
+| `ON_DEMAND_LIBRARIES` | No | Optional. Comma-separated Jellyfin library names that hold on-demand (Gelato) copies stored as ordinary files. Jellyfin items with `LocationType` Remote (Gelato stubs such as `gelato://stub/...`) count as on demand automatically and need no entry here; an empty value means only Remote items count and no Jellyfin library listing is made by the heart poll. The names are matched against the folders Jellyfin reports at library sync time; item paths are compared with those folders' locations |
 | `JELLYFIN_BASE_URL` | If using Jellyfin | Base Jellyfin URL |
 | `JELLYFIN_API_KEY` | If using Jellyfin | Used to list users, read history, and handle plugin install flows |
 | `PLEX_BASE_URL` | If using Plex | Base Plex Media Server URL |

@@ -496,11 +496,12 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         label="On-Demand Libraries",
         group="Integrations",
         description=(
-            "Comma-separated Jellyfin library names whose items are on-demand (Gelato) copies, for example "
-            "'Gelato'. Blank means no library is on demand, so heart-to-Seer requests nothing. The library "
-            "names are matched against the folders Jellyfin reports at library sync time."
+            "Optional. Comma-separated Jellyfin library names whose items are on-demand (Gelato) copies stored "
+            "as ordinary files, for example 'Gelato On Demand'. Jellyfin items with LocationType Remote (Gelato "
+            "stubs) count as on demand automatically and need no entry here. Leave blank when every on-demand "
+            "title is Remote."
         ),
-        placeholder="Gelato",
+        placeholder="Gelato On Demand",
     ),
     SettingFieldDefinition(
         key="jellyfin_base_url",

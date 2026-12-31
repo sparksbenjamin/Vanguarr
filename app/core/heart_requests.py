@@ -129,8 +129,49 @@ def resolve_on_demand_targets(
     return roots, item_ids
 
 
+def item_location_type(item: dict[str, Any]) -> str:
+    """Normalise the Jellyfin `LocationType` value to `file_system`, `remote`, `virtual`, `offline` or "".
+
+    Jellyfin serialises the enum as its name in API answers (`"Remote"`, `"FileSystem"`, ...), but accept
+    the numeric enum (FileSystem=0, Remote=1, Virtual=2, Offline=3) too so a different serialiser cannot
+    silently turn every on-demand title local.
+    """
+
+    raw = item.get("LocationType")
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, int):
+        return {0: "file_system", 1: "remote", 2: "virtual", 3: "offline"}.get(raw, "")
+    text = str(raw).strip().lower().replace("_", "").replace("-", "")
+    if text in {"filesystem", "0"}:
+        return "file_system"
+    if text in {"remote", "1"}:
+        return "remote"
+    if text in {"virtual", "2"}:
+        return "virtual"
+    if text in {"offline", "3"}:
+        return "offline"
+    return ""
+
+
 def item_is_on_demand(item: dict[str, Any], *, roots: list[str], library_item_ids: set[str]) -> bool:
+    """Is this Jellyfin item an on-demand (Gelato) copy?
+
+    The item's own marker decides: `LocationType` Remote (Gelato stub items carry a `gelato://...` path)
+    is on demand with no setting at all. Items that are not FileSystem or Remote (channel, virtual,
+    offline, unknown) are never on demand. A FileSystem item is on demand only when it sits under one of
+    the operator-listed on-demand libraries, or reports one of them as its parent.
+    """
+
+    if item.get("ChannelId") or str(item.get("SourceType") or "").strip().lower() == "channel":
+        return False
     path = str(item.get("Path") or "").strip()
+    location_type = item_location_type(item)
+    if location_type == "remote":
+        # A remote item without a path has nothing to play; treat it as missing, not as on demand.
+        return bool(path)
+    if location_type not in {"", "file_system"}:
+        return False
     if path:
         for root in roots:
             if path == root or path.startswith(root + "/") or path.startswith(root + "\\"):
@@ -288,24 +329,23 @@ async def _favorite_items(service: Any, username: str, user_id: str) -> list[dic
     return [item for item in (items or []) if isinstance(item, dict)]
 
 
-async def _on_demand_targets(service: Any) -> tuple[list[str], set[str], str | None]:
-    """Resolve configured on-demand libraries to path roots and library ids.
+async def _on_demand_targets(service: Any) -> tuple[list[str], set[str]]:
+    """Resolve the optional on-demand library list to path roots and library item ids.
 
-    Returns (roots, library_item_ids, error_message). An empty configured list is an error message
-    telling the operator to set On-Demand Libraries.
+    Remote items are on demand without any setting, so an empty list (or a list that matches nothing,
+    or a Jellyfin that cannot list its libraries) is not an error: it just means only Remote items
+    count, and no library request is made when the list is empty.
     """
 
     library_names = parse_on_demand_libraries(service.settings.on_demand_libraries)
     if not library_names:
-        return [], set(), "On-Demand Libraries is not configured, so no title is treated as on demand."
-    client = service._jellyfin_client()
-    if client is None:
-        return [], set(), "Heart requests need Jellyfin; the active media server is not Jellyfin."
+        return [], set()
     try:
+        client = service._jellyfin_client()
         raw_folders = await client.get_library_folders()
-    except Exception as exc:  # pragma: no cover - defensive path, fakes cover the happy path
+    except Exception as exc:
         logger.warning("Heart requests could not read Jellyfin libraries: %s", exc)
-        return [], set(), f"Could not read Jellyfin libraries: {exc}"
+        return [], set()
     folders = [
         normalized
         for normalized in (service._normalize_library_folder(folder) for folder in raw_folders or [])
@@ -313,11 +353,11 @@ async def _on_demand_targets(service: Any) -> tuple[list[str], set[str], str | N
     ]
     roots, item_ids = resolve_on_demand_targets(folders, library_names)
     if not roots and not item_ids:
-        return [], set(), (
-            "None of the configured On-Demand Libraries matched a Jellyfin library: "
-            + ", ".join(library_names)
+        logger.warning(
+            "None of the configured On-Demand Libraries matched a Jellyfin library: %s",
+            ", ".join(library_names),
         )
-    return roots, item_ids, None
+    return roots, item_ids
 
 
 def _heart_item_ids(items: list[dict[str, Any]]) -> set[str]:
@@ -390,6 +430,8 @@ def _local_copy_exists(
     external_ids: dict[str, str],
     title: str,
     production_year: int | None,
+    roots: list[str],
+    library_item_ids: set[str],
 ) -> bool:
     conditions = []
     tmdb_id = _coerce_int(external_ids.get("tmdb"))
@@ -412,6 +454,8 @@ def _local_copy_exists(
         )
     )
     for row in rows:
+        if _library_row_is_on_demand(row, roots=roots, library_item_ids=library_item_ids):
+            continue
         if tmdb_id is not None and row.tmdb_id == tmdb_id:
             return True
         if tvdb_id is not None and row.tvdb_id == tvdb_id:
@@ -423,6 +467,25 @@ def _local_copy_exists(
             if production_year is None or row.production_year is None or row.production_year == production_year:
                 return True
     return False
+
+
+def _library_row_is_on_demand(row: Any, *, roots: list[str], library_item_ids: set[str]) -> bool:
+    """Is this indexed library row an on-demand copy?
+
+    Library rows written before the on_demand column existed start as local until the next Library Sync.
+    Their stored Jellyfin payload still carries the item's own marker, so an old Gelato row (Remote) is
+    recognised here and cannot be mistaken for a local copy that blocks the request for good.
+    """
+
+    if bool(getattr(row, "on_demand", False)):
+        return True
+    try:
+        stored_item = json.loads(getattr(row, "payload_json", "") or "{}")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(stored_item, dict):
+        return False
+    return item_is_on_demand(stored_item, roots=roots, library_item_ids=library_item_ids)
 
 
 def _already_requested(
@@ -504,14 +567,7 @@ async def run_heart_request_poll(
         summary["summary"] = "No enabled profile has heart requests on."
         return summary
 
-    roots, library_item_ids, target_error = await _on_demand_targets(service)
-    if target_error:
-        # A configuration gap, not a per-title skip: log it, but do not fill the War Room with a row
-        # on every poll.
-        logger.warning("Heart poll skipped: %s", target_error)
-        summary["errors"].append(target_error)
-        summary["summary"] = f"Heart poll skipped: {target_error}"
-        return summary
+    roots, library_item_ids = await _on_demand_targets(service)
 
     try:
         users_by_name = await _jellyfin_users_by_name(service)
@@ -618,6 +674,8 @@ async def run_heart_request_poll(
             current_keys=current_keys,
             now=moment,
             summary=summary,
+            roots=roots,
+            library_item_ids=library_item_ids,
         )
 
     summary["summary"] = (
@@ -637,6 +695,8 @@ async def _process_due_requests(
     current_keys: dict[str, dict[str, Any]],
     now: datetime,
     summary: dict[str, Any],
+    roots: list[str],
+    library_item_ids: set[str],
 ) -> None:
     with service.session_scope() as session:
         due_rows = list(
@@ -696,6 +756,8 @@ async def _process_due_requests(
                 external_ids=external_ids,
                 title=title,
                 production_year=production_year,
+                roots=roots,
+                library_item_ids=library_item_ids,
             )
             already_requested = _already_requested(
                 session,
