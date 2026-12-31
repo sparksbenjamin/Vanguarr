@@ -893,6 +893,42 @@ def test_jellyfin_suggestions_api_returns_ranked_items(monkeypatch) -> None:
     }
 
 
+def test_jellyfin_suggestions_api_per_type_requests_per_media_type_limit(monkeypatch) -> None:
+    with TestClient(app) as client:
+        monkeypatch.setattr(
+            client.app.state.settings,
+            "snapshot",
+            lambda force=False: SimpleNamespace(suggestions_api_key="top-secret"),
+        )
+        captured: dict[str, object] = {}
+
+        def fake_get_suggestions(
+            username=None,
+            jellyfin_user_id=None,
+            limit=None,
+            per_media_type=False,
+        ):
+            captured["username"] = username
+            captured["limit"] = limit
+            captured["per_media_type"] = per_media_type
+            return []
+
+        monkeypatch.setattr(
+            client.app.state.vanguarr,
+            "get_suggestions",
+            fake_get_suggestions,
+        )
+
+        response = client.get(
+            "/api/jellyfin/suggestions?username=alice&limit=20&per_type=true",
+            headers={"Authorization": "Bearer top-secret"},
+        )
+
+    assert response.status_code == 200
+    assert captured == {"username": "alice", "limit": 20, "per_media_type": True}
+    assert response.json()["count"] == 0
+
+
 def test_seer_webhook_requires_bearer_token(monkeypatch) -> None:
     with TestClient(app) as client:
         monkeypatch.setattr(

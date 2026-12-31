@@ -1116,7 +1116,7 @@ def test_diversify_candidates_caps_one_lane_before_backfill() -> None:
     assert len(diversified) == 3
 
 
-def test_suggestion_snapshot_keeps_movies_when_tv_leaning_profile_fills_the_limit() -> None:
+def test_suggestion_snapshot_fills_each_media_type_up_to_the_limit() -> None:
     profile_summary = {
         "format_preference": {"preferred": "tv", "movie_plays": 1, "tv_plays": 4},
         "primary_genres": ["Sci-Fi"],
@@ -1152,12 +1152,11 @@ def test_suggestion_snapshot_keeps_movies_when_tv_leaning_profile_fills_the_limi
 
     snapshot = VanguarrService._select_suggestion_snapshot_candidates(ranked, limit=20)
 
-    assert len(snapshot) == 20
-    assert {item["media_type"] for item in snapshot} == {"movie", "tv"}
+    assert len(snapshot) == 24
     movies = [item for item in snapshot if item["media_type"] == "movie"]
     series = [item for item in snapshot if item["media_type"] == "tv"]
-    assert [item["title"] for item in movies] == ["Movie 100"]
-    assert len(series) == 19
+    assert len(movies) == 4
+    assert len(series) == 20
     series_scores = [float(item["recommendation_features"]["deterministic_score"]) for item in series]
     assert series_scores == sorted(series_scores, reverse=True)
 
@@ -1190,6 +1189,144 @@ def test_suggestion_snapshot_single_type_pool_matches_existing_selection() -> No
 
     assert [item["title"] for item in snapshot] == [item["title"] for item in expected]
     assert all(item["media_type"] == "tv" for item in snapshot)
+
+
+def _live_shaped_suggestion_fixture() -> tuple[dict, list[dict]]:
+    genres = ["Drama", "Crime", "Thriller", "Mystery"]
+    profile_summary = {
+        "format_preference": {"preferred": "tv", "movie_plays": 1, "tv_plays": 4},
+        "primary_genres": ["Drama", "Crime"],
+        "secondary_genres": ["Thriller", "Mystery"],
+        "recent_genres": ["Drama", "Crime"],
+        "adjacent_genres": [],
+        "ranked_genres": [
+            {"genre": "Drama", "weighted_score": 10},
+            {"genre": "Crime", "weighted_score": 8},
+            {"genre": "Thriller", "weighted_score": 6},
+            {"genre": "Mystery", "weighted_score": 4},
+        ],
+        "release_year_preference": {"bias": "recent"},
+        "top_titles": [{"title": "Justified", "play_count": 5, "media_type": "tv"}],
+        "repeat_titles": [],
+        "recent_momentum": [],
+        "favorite_titles": [],
+        "explicit_feedback": {},
+        "request_outcome_insights": {},
+        "top_keywords": [],
+        "favorite_people": [],
+        "preferred_brands": [],
+        "favorite_collections": [],
+        "adjacent_themes": [],
+        "genre_focus_share": None,
+    }
+
+    def candidate(media_type: str, index: int, *, rating: float, vote_count: int) -> dict:
+        return {
+            "media_type": media_type,
+            "media_id": index,
+            "title": f"{media_type.title()} {index:04d}",
+            "overview": "Fixture title.",
+            "genres": genres,
+            "rating": rating,
+            "vote_count": vote_count,
+            "popularity": 55.0,
+            "release_date": "2026-06-01",
+            "sources": ["library:indexed"],
+            "source_lanes": ["available_library"],
+            "media_info": {"status": "available"},
+            "external_ids": {"tmdb": str(100000 + index)},
+            "tmdb_details": {"keywords": ["fixture"], "featured_people": [], "brands": []},
+        }
+
+    shows = [candidate("tv", index, rating=8.0, vote_count=50) for index in range(422)]
+    movies = [candidate("movie", 10000 + index, rating=8.8, vote_count=200) for index in range(1936)]
+    return profile_summary, shows + movies
+
+
+def test_tv_leaning_live_shaped_pool_drops_movies_before_ai_and_per_type_ranking_recovers_both(tmp_path) -> None:
+    profile_summary, candidates = _live_shaped_suggestion_fixture()
+    threshold = 0.58
+    ranked = VanguarrService._rank_candidate_pool(candidates, profile_summary=profile_summary)
+    tv_ranked = [item for item in ranked if item["media_type"] == "tv"]
+    movie_ranked = [item for item in ranked if item["media_type"] == "movie"]
+
+    assert len(tv_ranked) == 422
+    assert len(movie_ranked) == 1936
+    assert [item["media_type"] for item in ranked[:24]] == ["tv"] * 24
+    assert min(item["recommendation_features"]["deterministic_score"] for item in tv_ranked) >= threshold
+    assert max(item["recommendation_features"]["deterministic_score"] for item in movie_ranked) < threshold
+    legacy_shortlist = VanguarrService._select_suggestion_ai_candidates(
+        ranked,
+        threshold=threshold,
+        limit=24,
+    )
+    assert [item["media_type"] for item in legacy_shortlist] == ["tv"] * 24
+
+    class FakeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_json(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            return {"decision": "RECOMMEND", "confidence": 0.8, "reasoning": "Fixture recommendation."}
+
+    llm = FakeLLM()
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        suggestions_limit=20,
+        suggestion_ai_candidate_limit=24,
+        suggestion_ai_threshold=threshold,
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=SimpleNamespace(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=llm,
+        session_factory=SimpleNamespace(),
+    )
+    viewing_history = {
+        "recent_plays": [],
+        "top_titles": [],
+        "recent_momentum": [],
+        "repeat_titles": [],
+        "primary_genres": ["Drama"],
+        "top_keywords": [],
+        "favorite_people": [],
+        "preferred_brands": [],
+        "favorite_collections": [],
+    }
+
+    merged, ai_scored, ai_reused = asyncio.run(
+        service._score_suggestion_candidates_with_ai(
+            ranked,
+            username="admin",
+            profile_payload=profile_summary,
+            viewing_history=viewing_history,
+        )
+    )
+    assert ai_scored == 48
+    assert ai_reused == 0
+    assert llm.calls == 48
+
+    display_candidates = VanguarrService._filter_suggestion_candidates_for_display(
+        merged,
+        threshold=threshold,
+    )
+    snapshot = VanguarrService._select_suggestion_snapshot_candidates(display_candidates, limit=20)
+
+    movies = [item for item in snapshot if item["media_type"] == "movie"]
+    series = [item for item in snapshot if item["media_type"] == "tv"]
+    assert len(movies) == 20
+    assert len(series) == 20
+    assert len(snapshot) == 40
+    assert all(
+        float(item["recommendation_features"]["hybrid_score"]) >= threshold
+        for item in snapshot
+    )
 
 
 def test_blend_confidences_uses_ai_weight_slider() -> None:
@@ -1418,6 +1555,54 @@ def test_get_suggestions_matches_hyphenated_jellyfin_user_id(tmp_path) -> None:
 
     assert len(results) == 1
     assert results[0].title == "Arrival"
+
+
+def test_get_suggestions_per_media_type_returns_up_to_limit_of_each_type(tmp_path) -> None:
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=SimpleNamespace(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+
+    with session_factory() as session:
+        rows = [
+            ("movie", "Movie One", 1, 0.91),
+            ("tv", "Show One", 2, 0.90),
+            ("movie", "Movie Two", 3, 0.85),
+            ("tv", "Show Two", 4, 0.84),
+            ("movie", "Movie Three", 5, 0.81),
+            ("tv", "Show Three", 6, 0.80),
+        ]
+        for media_type, title, rank, score in rows:
+            session.add(
+                SuggestedMedia(
+                    jellyfin_user_id="user-1",
+                    username="admin",
+                    rank=rank,
+                    media_type=media_type,
+                    title=title,
+                    score=score,
+                )
+            )
+        session.commit()
+
+    per_type = service.get_suggestions(username="admin", limit=2, per_media_type=True)
+    overall = service.get_suggestions(username="admin", limit=2)
+
+    assert [item.title for item in per_type] == ["Movie One", "Show One", "Movie Two", "Show Two"]
+    assert [item.title for item in overall] == ["Movie One", "Show One"]
 
 
 def test_get_log_feed_supports_filter_sort_and_paging(tmp_path) -> None:

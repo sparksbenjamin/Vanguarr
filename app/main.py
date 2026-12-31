@@ -387,6 +387,7 @@ async def jellyfin_suggestions_api(
     username: str = "",
     user_id: str = "",
     limit: int | None = None,
+    per_type: bool = False,
 ) -> dict[str, object]:
     settings = current_settings(request.app, force=True)
     require_bearer_token(request, settings.suggestions_api_key, purpose="suggestions API")
@@ -394,11 +395,19 @@ async def jellyfin_suggestions_api(
     service: VanguarrService = request.app.state.vanguarr
     normalized_username = username.strip() or None
     normalized_user_id = normalize_jellyfin_user_id(user_id)
-    suggestions = service.get_suggestions(
-        username=normalized_username,
-        jellyfin_user_id=normalized_user_id,
-        limit=limit,
-    )
+    if per_type:
+        suggestions = service.get_suggestions(
+            username=normalized_username,
+            jellyfin_user_id=normalized_user_id,
+            limit=limit,
+            per_media_type=True,
+        )
+    else:
+        suggestions = service.get_suggestions(
+            username=normalized_username,
+            jellyfin_user_id=normalized_user_id,
+            limit=limit,
+        )
 
     return {
         "username": normalized_username or (suggestions[0].username if suggestions else ""),

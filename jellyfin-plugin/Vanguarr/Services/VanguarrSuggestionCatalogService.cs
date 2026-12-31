@@ -78,7 +78,7 @@ public sealed class VanguarrSuggestionCatalogService
             user.Username);
 
         var resolvedSuggestions = new List<ResolvedVanguarrSuggestion>();
-        foreach (var suggestion in response.Items.OrderBy(item => item.Rank).Take(Math.Max(1, config.SuggestionLimit)))
+        foreach (var suggestion in response.Items.OrderBy(item => item.Rank).Take(Math.Max(1, config.SuggestionLimit) * 2))
         {
             var resolvedItem = ResolveSuggestion(user, suggestion);
             if (resolvedItem is null || resolvedSuggestions.Any(item => item.Item.Id == resolvedItem.Id))
@@ -116,9 +116,11 @@ public sealed class VanguarrSuggestionCatalogService
         string suggestedMediaType,
         CancellationToken cancellationToken)
     {
+        var config = Plugin.Instance?.Configuration ?? new PluginConfiguration();
         var allSuggestions = await GetResolvedSuggestionsAsync(user, cancellationToken).ConfigureAwait(false);
         return allSuggestions
             .Where(item => string.Equals(item.Suggestion.MediaType, suggestedMediaType, StringComparison.OrdinalIgnoreCase))
+            .Take(Math.Max(1, config.SuggestionLimit))
             .ToList();
     }
 
@@ -188,7 +190,7 @@ public sealed class VanguarrSuggestionCatalogService
     {
         var baseUrl = config.VanguarrBaseUrl.Trim().TrimEnd('/') + "/";
         var requestUri =
-            $"{baseUrl}api/jellyfin/suggestions?username={Uri.EscapeDataString(user.Username)}&user_id={Uri.EscapeDataString(user.Id.ToString())}&limit={Math.Max(1, config.SuggestionLimit)}";
+            $"{baseUrl}api/jellyfin/suggestions?username={Uri.EscapeDataString(user.Username)}&user_id={Uri.EscapeDataString(user.Id.ToString())}&limit={Math.Max(1, config.SuggestionLimit)}&per_type=true";
 
         using var client = new HttpClient
         {
