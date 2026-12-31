@@ -252,10 +252,13 @@ Vanguarr now publishes its ranked, requestable picks as a Stremio catalog addon 
 watch-history driven recommendations can be browsed and streamed without creating
 a Seerr request first.
 
-* **Per-profile catalogs:** one movie + one series catalog per Jellyfin profile
-  (`vanguarr-<profile>-movies`, `vanguarr-<profile>-shows`).
 * **Household catalog:** a blended top-picks catalog across every profile
-  (`vanguarr-all-movies`, `vanguarr-all-shows`).
+  (`vanguarr-all-movies`, `vanguarr-all-shows`) — published by default.
+* **Per-profile catalogs (opt-in):** list profile names in `Stremio Catalog
+  Profiles` (e.g. `Emily, John`) to also publish
+  `vanguarr-<profile>-movies` / `vanguarr-<profile>-shows`. Every published
+  catalog becomes a Gelato catalog entry, and disabled Gelato entries can still
+  claim items, so add profiles deliberately.
 * **IMDb-keyed metas:** titles are resolved to IMDb ids (candidate external ids
   first, then TMDb `external_ids` when TMDb credentials are configured, then
   the Seer detail endpoints) because Gelato keys items on IMDb ids.
@@ -366,6 +369,7 @@ Vanguarr has two kinds of configuration:
 * `Suggestion Repeat Watch Cutoff`: Treat titles watched at least this many times as rewatch territory and exclude them from suggestions.
 * `Stremio Catalog Enabled`: Publish the Stremio addon catalogs that Gelato/AIOStreams can import.
 * `Stremio Household Catalog Enabled`: Include the blended household catalog in the Stremio manifest.
+* `Stremio Catalog Profiles`: Comma-separated profile names to publish as their own Stremio catalogs (blank = household only).
 * `Stremio Catalog Limit`: How many ranked titles are stored per profile for the Stremio/Gelato catalogs.
 * `Stremio Catalog Minimum Score`: Minimum deterministic score for a title to enter the Stremio/Gelato catalogs.
 

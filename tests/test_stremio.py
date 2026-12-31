@@ -244,7 +244,7 @@ def test_refresh_stremio_catalogs_respects_disabled_setting() -> None:
 
 
 def test_stremio_catalog_payloads_filter_blend_and_paginate() -> None:
-    settings = Settings(stremio_catalog_limit=2)
+    settings = Settings(stremio_catalog_limit=2, stremio_catalog_profiles="alice")
     service, testing_session_local = _make_service(settings)
 
     with testing_session_local() as session:
@@ -284,7 +284,7 @@ def test_stremio_catalog_payloads_filter_blend_and_paginate() -> None:
 
 
 def test_stremio_manifest_omits_household_when_disabled() -> None:
-    settings = Settings(stremio_catalog_household_enabled=False)
+    settings = Settings(stremio_catalog_household_enabled=False, stremio_catalog_profiles="alice")
     service, testing_session_local = _make_service(settings)
 
     with testing_session_local() as session:
@@ -296,6 +296,20 @@ def test_stremio_manifest_omits_household_when_disabled() -> None:
 
     assert "vanguarr-all-movies" not in catalog_ids
     assert "vanguarr-alice-movies" in catalog_ids
+
+
+def test_stremio_manifest_publishes_only_household_by_default() -> None:
+    service, testing_session_local = _make_service(Settings())
+
+    with testing_session_local() as session:
+        session.add(_catalog_item("alice"))
+        session.add(_catalog_item("bob", imdb_id="tt0816692", title="Interstellar"))
+        session.commit()
+
+    manifest = service.stremio_manifest(version="0.2.2")
+    catalog_ids = [catalog["id"] for catalog in manifest["catalogs"]]
+
+    assert catalog_ids == ["vanguarr-all-movies", "vanguarr-all-shows"]
 
 
 def test_tmdb_get_imdb_id_uses_external_ids_endpoint_and_caches() -> None:
@@ -356,16 +370,16 @@ def test_stremio_http_endpoints_serve_manifest_and_catalog() -> None:
             manifest = manifest_response.json()
             assert manifest["resources"] == ["catalog"]
             slugs = {catalog["id"] for catalog in manifest["catalogs"]}
-            assert "vanguarr-stremio-http-test-movies" in slugs
+            assert "vanguarr-all-movies" in slugs
+            assert "vanguarr-all-shows" in slugs
+            assert "vanguarr-stremio-http-test-movies" not in slugs
 
-            catalog_response = client.get("/stremio/catalog/movie/vanguarr-stremio-http-test-movies.json")
-            assert catalog_response.status_code == 200
-            metas = catalog_response.json()["metas"]
-            assert [meta["id"] for meta in metas] == ["tt0133093"]
-            assert metas[0]["type"] == "movie"
-            assert metas[0]["name"] == "The Matrix"
+            household_response = client.get("/stremio/catalog/movie/vanguarr-all-movies.json")
+            assert household_response.status_code == 200
+            household_metas = {meta["id"] for meta in household_response.json()["metas"]}
+            assert "tt0133093" in household_metas
 
-            paged_response = client.get("/stremio/catalog/movie/vanguarr-stremio-http-test-movies/skip=1.json")
+            paged_response = client.get("/stremio/catalog/movie/vanguarr-all-movies/skip=1000.json")
             assert paged_response.status_code == 200
             assert paged_response.json()["metas"] == []
 

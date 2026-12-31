@@ -136,6 +136,7 @@ class Settings(BaseSettings):
     suggestion_repeat_watch_cutoff: int = 3
     stremio_catalog_enabled: bool = True
     stremio_catalog_household_enabled: bool = True
+    stremio_catalog_profiles: str = ""
     stremio_catalog_limit: int = 40
     stremio_catalog_min_score: float = 0.0
     stremio_catalog_cron: str = "30 5 * * *"
@@ -853,6 +854,16 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         group="Tuning",
         description="Include the blended household catalog (top picks across every profile) in the Stremio manifest.",
         input_type="checkbox",
+    ),
+    SettingFieldDefinition(
+        key="stremio_catalog_profiles",
+        label="Stremio Catalog Profiles",
+        group="Tuning",
+        description=(
+            "Comma-separated profile names to publish as their own Stremio catalogs (e.g. 'Emily, John'). "
+            "Leave blank to publish only the household catalog. Extra catalogs become extra Gelato catalog "
+            "entries, so add profiles deliberately."
+        ),
     ),
     SettingFieldDefinition(
         key="stremio_catalog_limit",

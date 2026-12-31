@@ -3359,16 +3359,35 @@ class VanguarrService:
             "errors": errors,
         }
 
+    def stremio_catalog_profiles(self) -> list[str]:
+        """Return the configured profile names that should be published as their own catalogs."""
+        raw = str(self.settings.stremio_catalog_profiles or "")
+        return [name.strip() for name in raw.split(",") if name.strip()]
+
     def stremio_catalog_definitions(self) -> list[dict[str, Any]]:
-        """Return the catalog definitions advertised by the Stremio addon manifest."""
+        """Return the catalog definitions advertised by the Stremio addon manifest.
+
+        Profile catalogs are opt-in (``stremio_catalog_profiles``) because every
+        catalog exposed by the addon becomes a Gelato catalog entry, and disabled
+        Gelato entries can still claim items. Blank means household-only.
+        """
         with self.session_scope() as session:
-            usernames = list(
+            stored_usernames = list(
                 session.scalars(
                     select(StremioCatalogItem.username)
                     .distinct()
                     .order_by(StremioCatalogItem.username.asc())
                 )
             )
+
+        configured_names = self.stremio_catalog_profiles()
+        stored_by_casefold = {name.casefold(): name for name in stored_usernames}
+        usernames = [
+            stored_by_casefold[name.casefold()]
+            for name in configured_names
+            if name.casefold() in stored_by_casefold
+        ]
+
         return stremio_catalog.build_catalog_definitions(
             usernames,
             include_household=bool(self.settings.stremio_catalog_household_enabled),
