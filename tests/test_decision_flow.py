@@ -1116,6 +1116,82 @@ def test_diversify_candidates_caps_one_lane_before_backfill() -> None:
     assert len(diversified) == 3
 
 
+def test_suggestion_snapshot_keeps_movies_when_tv_leaning_profile_fills_the_limit() -> None:
+    profile_summary = {
+        "format_preference": {"preferred": "tv", "movie_plays": 1, "tv_plays": 4},
+        "primary_genres": ["Sci-Fi"],
+        "secondary_genres": [],
+        "recent_genres": [],
+        "adjacent_genres": [],
+        "ranked_genres": [],
+        "release_year_preference": {"bias": "balanced"},
+    }
+
+    def candidate(media_type: str, index: int) -> dict:
+        return {
+            "media_type": media_type,
+            "media_id": index,
+            "title": f"{media_type.title()} {index:03d}",
+            "genres": ["Sci-Fi"],
+            "rating": 8.0,
+            "vote_count": 1000,
+            "popularity": 50.0,
+            "release_date": "2020-01-01",
+            "sources": ["library:indexed"],
+            "source_lanes": ["available_library"],
+            "media_info": {"status": "available"},
+        }
+
+    candidates = [candidate("tv", index) for index in range(24)]
+    candidates.extend(candidate("movie", 100 + index) for index in range(4))
+    ranked = VanguarrService._rank_candidate_pool(candidates, profile_summary=profile_summary)
+    sorted_candidates = VanguarrService._sort_suggestion_candidates(ranked)
+
+    diversified = VanguarrService._diversify_candidates(sorted_candidates, limit=20)
+    assert {item["media_type"] for item in diversified} == {"tv"}
+
+    snapshot = VanguarrService._select_suggestion_snapshot_candidates(ranked, limit=20)
+
+    assert len(snapshot) == 20
+    assert {item["media_type"] for item in snapshot} == {"movie", "tv"}
+    movies = [item for item in snapshot if item["media_type"] == "movie"]
+    series = [item for item in snapshot if item["media_type"] == "tv"]
+    assert [item["title"] for item in movies] == ["Movie 100"]
+    assert len(series) == 19
+    series_scores = [float(item["recommendation_features"]["deterministic_score"]) for item in series]
+    assert series_scores == sorted(series_scores, reverse=True)
+
+
+def test_suggestion_snapshot_single_type_pool_matches_existing_selection() -> None:
+    profile_summary = {
+        "format_preference": {"preferred": "tv", "movie_plays": 0, "tv_plays": 5},
+        "primary_genres": ["Sci-Fi"],
+        "release_year_preference": {"bias": "balanced"},
+    }
+    candidates = [
+        {
+            "media_type": "tv",
+            "media_id": index,
+            "title": f"Series {index:03d}",
+            "genres": ["Sci-Fi"],
+            "rating": 8.0,
+            "vote_count": 500,
+            "sources": ["library:indexed"],
+            "source_lanes": ["available_library"],
+            "release_date": "2020-01-01",
+        }
+        for index in range(8)
+    ]
+    ranked = VanguarrService._rank_candidate_pool(candidates, profile_summary=profile_summary)
+    sorted_candidates = VanguarrService._sort_suggestion_candidates(ranked)
+    expected = VanguarrService._diversify_candidates(sorted_candidates, limit=5)
+
+    snapshot = VanguarrService._select_suggestion_snapshot_candidates(ranked, limit=5)
+
+    assert [item["title"] for item in snapshot] == [item["title"] for item in expected]
+    assert all(item["media_type"] == "tv" for item in snapshot)
+
+
 def test_blend_confidences_uses_ai_weight_slider() -> None:
     mostly_code = VanguarrService._blend_confidences(
         deterministic_score=0.40,

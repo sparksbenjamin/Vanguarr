@@ -4512,8 +4512,8 @@ class VanguarrService:
             ai_candidates,
             threshold=self.settings.suggestion_ai_threshold,
         )
-        selected_candidates = self._diversify_candidates(
-            self._sort_suggestion_candidates(display_candidates),
+        selected_candidates = self._select_suggestion_snapshot_candidates(
+            display_candidates,
             limit=max(1, int(self.settings.suggestions_limit)),
         )
 
@@ -5948,6 +5948,70 @@ class VanguarrService:
             )
         )
         return ranked
+
+    @classmethod
+    def _select_suggestion_snapshot_candidates(
+        cls,
+        candidates: list[dict[str, Any]],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        sorted_candidates = cls._sort_suggestion_candidates(candidates)
+        selected = cls._diversify_candidates(sorted_candidates, limit=limit)
+        return cls._ensure_suggestion_media_type_mix(sorted_candidates, selected, limit=limit)
+
+    @classmethod
+    def _ensure_suggestion_media_type_mix(
+        cls,
+        sorted_candidates: list[dict[str, Any]],
+        selected: list[dict[str, Any]],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        present_types = {str(candidate.get("media_type") or "") for candidate in sorted_candidates} & {"movie", "tv"}
+        selected_types = {str(candidate.get("media_type") or "") for candidate in selected}
+        missing_types = [
+            media_type
+            for media_type in ("movie", "tv")
+            if media_type in present_types and media_type not in selected_types
+        ]
+        if not missing_types:
+            return selected
+
+        balanced = list(selected)
+        selected_keys = {cls._candidate_key(candidate) for candidate in balanced}
+        for media_type in missing_types:
+            replacement = next(
+                (
+                    candidate
+                    for candidate in sorted_candidates
+                    if str(candidate.get("media_type") or "") == media_type
+                    and cls._candidate_key(candidate) not in selected_keys
+                ),
+                None,
+            )
+            if replacement is None:
+                continue
+            if len(balanced) < limit:
+                balanced.append(replacement)
+                selected_keys.add(cls._candidate_key(replacement))
+                continue
+
+            type_counts = Counter(str(candidate.get("media_type") or "") for candidate in balanced)
+            replace_index = next(
+                (
+                    index
+                    for index in range(len(balanced) - 1, -1, -1)
+                    if type_counts[str(balanced[index].get("media_type") or "")] > 1
+                ),
+                None,
+            )
+            if replace_index is None:
+                continue
+            selected_keys.discard(cls._candidate_key(balanced[replace_index]))
+            balanced[replace_index] = replacement
+            selected_keys.add(cls._candidate_key(replacement))
+        return cls._sort_suggestion_candidates(balanced)
 
     @classmethod
     def _filter_suggestion_candidates_for_display(

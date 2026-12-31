@@ -14,6 +14,7 @@ All notable changes to Vanguarr are tracked here.
 * Batched the request-history payload lookup and the per-run library/request context loads used by the Decision Engine, so request history and multi-user runs issue a bounded number of queries instead of scaling with rows and users.
 * Library Sync no longer rewrites every library row on every run; unchanged rows get a single bulk `last_seen_at` refresh, making no-change syncs much lighter.
 * Bounded Plex history metadata fetches to 6 concurrent requests, matching TMDb enrichment, so long Plex histories no longer send hundreds of simultaneous requests to the Plex server.
+* Fixed Suggested For You snapshots returning only one media type for users whose format preference leaned toward series or movies; the suggestion snapshot now keeps at least one eligible movie and one eligible series when both exist in the candidate pool, while single-type pools and Decision Engine scoring are unchanged.
 
 ## [0.2.2] - 2026-04-14
 
