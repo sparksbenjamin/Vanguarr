@@ -23,7 +23,7 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
-from app.core import heart_requests, library_facts, viewing_merge, viewing_record
+from app.core import heart_requests, library_facts, v041_lists, viewing_merge, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
@@ -293,6 +293,29 @@ class VanguarrService:
 
         return await build_judge_export(self, now=now, include_history=include_history)
 
+    async def run_v041_lists(
+        self,
+        *,
+        trigger: str = "manual",
+        usernames: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Fast V-041 list refresh (recipe path, no model calls)."""
+
+        return await v041_lists.refresh_v041_lists(
+            self, trigger=trigger, usernames=usernames, now=now
+        )
+
+    def get_v041_lists_snapshot(self) -> dict[str, Any]:
+        """V-041 list refresh state and the shown-list feedback counter."""
+
+        return v041_lists.build_snapshot(self)
+
+    def get_list_feedback(self) -> dict[str, Any]:
+        """How many started titles had been on a shown list before."""
+
+        return v041_lists.build_list_feedback(self)
+
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()
         if not cleaned_username:
@@ -499,6 +522,7 @@ class VanguarrService:
             "heart_requests": "Heart to Seer",
             "viewing_record": "Viewing Record",
             "library_facts": "Library Facts",
+            "v041_lists": "V-041 Lists",
         }
         normalized = str(engine or "").strip()
         return labels.get(normalized, normalized.replace("_", " ").title() or "System")
@@ -3429,7 +3453,12 @@ class VanguarrService:
             session.commit()
 
         try:
-            viewing_record.record_stremio_impressions(self, current_username, rows)
+            viewing_record.record_stremio_impressions(
+                self,
+                current_username,
+                rows,
+                scoring_version=str(getattr(self.settings, "scoring_version", "baseline") or "baseline"),
+            )
         except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
             logger.exception("Could not record Stremio impressions for %s", current_username)
 
@@ -4815,7 +4844,12 @@ class VanguarrService:
                 )
 
         try:
-            viewing_record.record_suggested_impressions(self, current_username, selected_candidates)
+            viewing_record.record_suggested_impressions(
+                self,
+                current_username,
+                selected_candidates,
+                scoring_version=str(getattr(self.settings, "scoring_version", "baseline") or "baseline"),
+            )
         except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
             logger.exception("Could not record suggestion impressions for %s", current_username)
         emit_progress(f"Completed suggestion refresh for {current_username}.", 5, "complete")

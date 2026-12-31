@@ -906,6 +906,24 @@ async def library_facts_status(request: Request) -> JSONResponse:
     )
 
 
+@app.post("/api/settings/v041-lists/run")
+async def run_v041_lists_now(request: Request) -> JSONResponse:
+    started, message = request.app.state.background_runner.launch_v041_lists()
+    return JSONResponse({"ok": True, "started": started, "detail": message})
+
+
+@app.get("/api/settings/v041-lists/status")
+async def v041_lists_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_v041_lists_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
+        }
+    )
+
+
 @app.post("/api/settings/scheduling/request-status-sync/run")
 async def run_request_status_sync_now(request: Request) -> JSONResponse:
     settings = current_settings(request.app, force=True)

@@ -61,6 +61,13 @@ def _migrate_runtime_schema() -> None:
         if "on_demand" not in library_columns:
             statements.append("ALTER TABLE library_media ADD COLUMN on_demand BOOLEAN NOT NULL DEFAULT 0")
 
+    if "list_impressions" in table_names:
+        impression_columns = {column["name"] for column in inspector.get_columns("list_impressions")}
+        if "scoring_version" not in impression_columns:
+            statements.append(
+                "ALTER TABLE list_impressions ADD COLUMN scoring_version VARCHAR(32) NOT NULL DEFAULT ''"
+            )
+
     if not statements:
         return
 

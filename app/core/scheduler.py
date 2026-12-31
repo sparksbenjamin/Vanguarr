@@ -114,6 +114,16 @@ class EngineScheduler:
                 coalesce=True,
                 max_instances=1,
             )
+        if str(getattr(settings, "scoring_version", "baseline") or "").strip().lower() == "v041_recipe":
+            scheduler.add_job(
+                self.runner.launch_v041_lists_async,
+                trigger=CronTrigger.from_crontab(settings.v041_list_refresh_cron, timezone=timezone),
+                id="v041_lists",
+                name="V-041 Lists",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
         scheduler.start()
         self._scheduler = scheduler
 

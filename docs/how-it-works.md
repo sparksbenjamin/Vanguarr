@@ -176,6 +176,21 @@ per-user access and TMDb facts - to `<DATA_DIR>/v041-judge-export.json` with
 `python -m app.core.v041_export`, for the offline day-by-day replay. The file stays local; nothing
 from the household is committed or bundled.
 
+## V-041 Fast Lists
+
+When the V-041 recipe is the active scoring version (`scoring_version = v041_recipe`), Vanguarr
+rebuilds each person's `Suggested For You` snapshot and Stremio catalog with a fast path that
+makes no model calls: the pure recipe scores the library titles from the merged viewing record,
+per-user library access, hard blocks and cached TMDb facts, and the lists fill by rank. The
+refresh runs daily and shortly after someone finishes something (the viewing-record sync notices
+a session that reached 90% of the title's runtime), because mood is worth catching while it is
+fresh.
+
+Every shown list (suggestions and Stremio catalogs) is recorded with the scoring version that
+produced it, and a counter shows how many started titles had been on a shown list before, so real
+use decides which scoring wins. While the recipe version is not active, the fast path does
+nothing and today's suggestion refresh keeps running unchanged.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

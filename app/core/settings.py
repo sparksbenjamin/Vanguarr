@@ -146,6 +146,7 @@ class Settings(BaseSettings):
     viewing_record_retention_days: int = 730
     library_facts_enabled: bool = True
     library_facts_cron: str = "45 2 * * *"
+    v041_list_refresh_cron: str = "0 6 * * *"
 
     media_server_provider: str = "jellyfin"
     on_demand_libraries: str = ""
@@ -283,7 +284,7 @@ class Settings(BaseSettings):
             raise ValueError(f"Media server provider must be one of: {', '.join(sorted(valid))}.")
         return provider
 
-    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron", "viewing_record_cron", "library_facts_cron")
+    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron", "viewing_record_cron", "library_facts_cron", "v041_list_refresh_cron")
     @classmethod
     def validate_cron_expression(cls, value: str) -> str:
         CronTrigger.from_crontab(value)
@@ -990,6 +991,18 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
             "a bounded number per run."
         ),
         placeholder="45 2 * * *",
+    ),
+    SettingFieldDefinition(
+        key="v041_list_refresh_cron",
+        label="V-041 List Refresh Schedule",
+        group="Scheduling",
+        description=(
+            "Daily schedule for the fast V-041 list refresh (only registered while Scoring Version "
+            "is the V-041 recipe). It rebuilds each person's Suggested For You and Stremio "
+            "snapshots from the merged viewing record, library titles and cached TMDb facts, with "
+            "no model calls; lists also refresh shortly after someone finishes something."
+        ),
+        placeholder="0 6 * * *",
     ),
     SettingFieldDefinition(
         key="llm_temperature",

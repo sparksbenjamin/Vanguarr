@@ -354,6 +354,7 @@ class ListImpression(Base):
     times_shown: Mapped[int] = mapped_column(Integer, default=1)
     last_rank: Mapped[int] = mapped_column(Integer, default=0)
     best_rank: Mapped[int] = mapped_column(Integer, default=0)
+    scoring_version: Mapped[str] = mapped_column(String(32), default="")
     played_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     played_session_pk: Mapped[int | None] = mapped_column(Integer, nullable=True)
 

@@ -88,6 +88,7 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
 | `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync: Playback Reporting import or active-session recording, then the retention purge |
 | `LIBRARY_FACTS_CRON` | `45 2 * * *` | Background TMDb library-facts refresh (bounded number of due titles per run) |
+| `V041_LIST_REFRESH_CRON` | `0 6 * * *` | Daily V-041 fast list refresh (registered only while `SCORING_VERSION` is `v041_recipe`; no model calls) |
 
 `VIEWING_RECORD_ENABLED` (default `true`) and `VIEWING_RECORD_RETENTION_DAYS` (default `730`, `0` keeps every row) are described in [Viewing Record](#viewing-record) below.
 
@@ -249,6 +250,18 @@ python -m app.core.v041_export [--output PATH] [--no-history]
 
 The default output is `<DATA_DIR>/v041-judge-export.json`; it stays local and is never committed
 or bundled. The shapes are fixed by `.fleet/briefs/V-041-interface.md`.
+
+## V-041 Fast List Refresh
+
+When `SCORING_VERSION` is `v041_recipe`, `app/core/v041_lists.py` rebuilds each person's
+Suggested For You snapshot and on-demand Stremio catalog from the merged viewing record, the
+library titles and the cached TMDb facts through the pure recipe - no model calls. It runs daily
+(`V041_LIST_REFRESH_CRON`) and right after a viewing-record sync sees someone finish a title
+(90% of the runtime). Every shown list is stored with its scoring version
+(`list_impressions.scoring_version`), and `GET /api/settings/v041-lists/status` returns the list
+feedback: how many started titles had been on a shown list before, plus the last run
+(`POST /api/settings/v041-lists/run` starts one). While the recipe version is not active the
+path does nothing.
 
 ## Runtime Data Layout
 
