@@ -71,6 +71,8 @@ Those views are driven by:
 * Jellyfin library indexing from Vanguarr
 * real Jellyfin library items as the final resolved targets
 
+It also carries a **Quiet Handover** task: when a Gelato streamed copy and a real local file exist for the same movie, it copies every user's watch state onto the local copy, checks it, and removes the streamed copy. The task is off by default and report-only by default, writes a snapshot before changing anything, and never touches shows (shows are report-only). See the [Jellyfin Plugin Setup](../docs/jellyfin-plugin.md#quiet-handover-streamed-copy-to-local-copy) guide for the settings, the gates, and the report and journal files.
+
 ## 🛡️ Why This Approach Works
 
 There are a lot of ugly ways to fake personalized recommendations in Jellyfin.
