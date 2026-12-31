@@ -243,6 +243,19 @@ still fail closed on unknown ratings), and the status page shows "first fill don
 titles waiting for facts". Until item details arrive an episode cannot be tied to its show, so
 it is skipped rather than counted as a title of its own.
 
+## List Reasons (V-037 part D)
+
+`List Reasons Enabled` (default off) adds a separate background pass that decorates the list
+rows after a refresh has already written and returned its Suggested For You and Stremio lists.
+For each shown title it asks the configured model for one short "because you liked..." line
+using only the score parts and facts passed in; the prompt includes this account's own watched
+titles and forbids household/family claims, other usernames and other people's viewing. Every
+named or quoted title is checked against that account's own local playback history. A missing,
+empty, failed, leaking or unverifiable answer leaves the existing code-made reason in place.
+The model limit is 4000 tokens with one logged retry at 8000 when the answer is empty. The
+pass updates only reasons (the SuggestedMedia `reasoning` column and Stremio payload
+`reason`) and never changes list order, membership or the refresh's timing.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

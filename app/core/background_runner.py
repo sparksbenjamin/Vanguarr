@@ -190,6 +190,18 @@ class BackgroundEngineRunner:
     async def launch_library_facts_async(self) -> tuple[bool, str]:
         return self.launch_library_facts(source="scheduler")
 
+    def launch_list_reasons(self, *, source: str = "manual") -> tuple[bool, str]:
+        return self._launch(
+            engine_name="list_reasons",
+            label="List Reasons",
+            target=None,
+            source=source,
+            job_factory=lambda: self.service.run_list_reasons(trigger_source=source),
+        )
+
+    async def launch_list_reasons_async(self) -> tuple[bool, str]:
+        return self.launch_list_reasons(source="scheduler")
+
     def launch_v041_lists(self, *, source: str = "manual") -> tuple[bool, str]:
         return self._launch(
             engine_name="v041_lists",
@@ -313,6 +325,22 @@ class BackgroundEngineRunner:
             self._continue_viewing_record_import(result)
         if engine_name == "library_sync":
             self._kick_library_facts_after_sync(result)
+        if engine_name in {"v041_lists", "suggested_for_you"}:
+            self._kick_list_reasons()
+
+    def _kick_list_reasons(self) -> None:
+        """Decorate lists after the refresh task has already written and returned."""
+        try:
+            settings = self.service.settings
+            if hasattr(settings, "snapshot"):
+                settings = settings.snapshot()
+            if not bool(getattr(settings, "list_reasons_enabled", False)):
+                return
+        except Exception:  # noqa: BLE001 - a broken settings object must not break the runner
+            return
+        started, _message = self.launch_list_reasons(source="refresh_chain")
+        if started:
+            logger.info("List refresh finished; a separate list-reasons decoration pass is queued.")
 
     def _kick_library_facts_after_sync(self, result: Any) -> None:
         """New titles added by a library sync get their TMDb facts right away."""

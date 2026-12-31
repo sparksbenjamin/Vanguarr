@@ -79,6 +79,11 @@ SECTION_DESCRIPTIONS: dict[str, str] = {
         "recommendation lists) cached in Vanguarr's local database and refreshed slowly. "
         "Fetched from TMDb only while this switch is on and TMDb is configured."
     ),
+    "List Reasons": (
+        "After the list refresh writes the lists, a separate background pass can replace each "
+        "shown title's reason with a short because-you-liked line built only from score parts "
+        "and facts passed in. It decorates only and never changes list order or membership."
+    ),
 }
 
 
@@ -677,6 +682,9 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
     library_facts_snapshot = None
     if settings_page_def.slug == "library-facts":
         library_facts_snapshot = request.app.state.vanguarr.get_library_facts_snapshot()
+    list_reasons_snapshot = None
+    if settings_page_def.slug == "list-reasons":
+        list_reasons_snapshot = request.app.state.vanguarr.get_list_reasons_snapshot()
     v041_fill = request.app.state.vanguarr.get_v041_fill_status()
     return templates.TemplateResponse(
         request=request,
@@ -696,6 +704,7 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
             "request_status_sync_snapshot": request_status_sync_snapshot,
             "viewing_record_snapshot": viewing_record_snapshot,
             "library_facts_snapshot": library_facts_snapshot,
+            "list_reasons_snapshot": list_reasons_snapshot,
             "v041_fill": v041_fill,
         },
     )
@@ -935,6 +944,27 @@ async def library_facts_status(request: Request) -> JSONResponse:
             "task": snapshot.get("task"),
         }
     )
+
+
+@app.post("/api/settings/list-reasons/run")
+async def run_list_reasons_now(request: Request) -> JSONResponse:
+    settings = current_settings(request.app, force=True)
+    if not settings.list_reasons_enabled:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "detail": "Turn List Reasons on and save the List Reasons settings before running it.",
+            },
+        )
+    started, message = request.app.state.background_runner.launch_list_reasons()
+    return JSONResponse({"ok": True, "started": started, "detail": message})
+
+
+@app.get("/api/settings/list-reasons/status")
+async def list_reasons_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_list_reasons_snapshot()
+    return JSONResponse({"ok": True, "snapshot": snapshot, "task": snapshot.get("task")})
 
 
 @app.post("/api/settings/v041-lists/run")

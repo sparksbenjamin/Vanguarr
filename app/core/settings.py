@@ -155,6 +155,7 @@ class Settings(BaseSettings):
     viewing_record_retention_days: int = 730
     library_facts_enabled: bool = True
     library_facts_cron: str = "45 2 * * *"
+    list_reasons_enabled: bool = False
     v041_list_refresh_cron: str = "0 6 * * *"
 
     media_server_provider: str = "jellyfin"
@@ -1056,6 +1057,20 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
             "a bounded number per run."
         ),
         placeholder="45 2 * * *",
+    ),
+    SettingFieldDefinition(
+        key="list_reasons_enabled",
+        label="List Reasons Enabled",
+        group="List Reasons",
+        description=(
+            "After the daily list refresh has written its lists, a separate background pass "
+            "replaces each shown title's short reason with a truthful 'because you liked...' "
+            "line built only from score parts and facts passed to the model. Every named title "
+            "is checked against that account's own history, wording is neutral for shared and "
+            "limited accounts, and any bad or missing answer keeps the code-made reason. Lists "
+            "never change order or membership and the refresh is never delayed; off by default."
+        ),
+        input_type="checkbox",
     ),
     SettingFieldDefinition(
         key="v041_list_refresh_cron",

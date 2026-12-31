@@ -23,7 +23,7 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
-from app.core import heart_requests, library_facts, v041_lists, viewing_merge, viewing_record
+from app.core import heart_requests, library_facts, v037_reasons, v041_lists, viewing_merge, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
@@ -338,9 +338,30 @@ class VanguarrService:
         return v041_lists.build_list_feedback(self)
 
     def get_v041_fill_status(self) -> dict[str, Any]:
-        """Whether the V-041 first fill (library facts and session item details) is complete."""
+        """Whether the one-time V-041 first fill is complete for list readiness."""
 
         return v041_lists.fill_status(self)
+
+    async def run_list_reasons(
+        self,
+        *,
+        now: datetime | None = None,
+        usernames: list[str] | None = None,
+        llm: Any = None,
+        trigger_source: str = "manual",
+    ) -> dict[str, Any]:
+        """Decorate already-written lists with truthful reasons (never reorders rows)."""
+
+        return await v037_reasons.run_list_reasons(
+            self,
+            now=now,
+            usernames=usernames,
+            llm=llm,
+            trigger_source=trigger_source,
+        )
+
+    def get_list_reasons_snapshot(self) -> dict[str, Any]:
+        return v037_reasons.build_snapshot(self)
 
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()
@@ -548,6 +569,7 @@ class VanguarrService:
             "heart_requests": "Heart to Seer",
             "viewing_record": "Viewing Record",
             "library_facts": "Library Facts",
+            "list_reasons": "List Reasons",
             "v041_lists": "V-041 Lists",
         }
         normalized = str(engine or "").strip()
