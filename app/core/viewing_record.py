@@ -29,6 +29,7 @@ from app.core.models import (
     PlaybackSession,
     ViewingRecordState,
 )
+from app.core.v041_contract import v041_share_sum
 
 logger = logging.getLogger("vanguarr.viewing_record")
 
@@ -974,20 +975,43 @@ def _title_stats(
     rows = sorted(group.sessions, key=lambda row: (row.started_at, row.id or 0))
     counted = [row for row in rows if not row.is_tiny and not row.is_invalid and row.duration_seconds > 0]
     seconds = sum(row.duration_seconds for row in counted)
-    shares = [share for share in (_finish_share(row) for row in counted) if share is not None]
+    item_share_lists: dict[str, list[float]] = defaultdict(list)
+    for row in counted:
+        share = _finish_share(row)
+        if share is None:
+            continue
+        item_key = str(row.item_id or row.title or f"row:{row.id or 0}")
+        item_share_lists[item_key].append(share)
+    item_totals = {
+        key: total
+        for key, values in item_share_lists.items()
+        if (total := v041_share_sum(values)) is not None
+    }
+    finished_items = {
+        key
+        for key, total in item_totals.items()
+        if total >= FINISHED_SHARE
+    }
     finished_rows = [
         row
         for row in counted
-        if (_finish_share(row) is not None and _finish_share(row) >= FINISHED_SHARE)
+        if str(row.item_id or row.title or f"row:{row.id or 0}") in finished_items
+        and _finish_share(row) is not None
     ]
     if group.media_type == "movie":
-        rewatches = max(0, len(finished_rows) - 1)
+        raw_total = sum(share for values in item_share_lists.values() for share in values)
+        completed_watches = int(raw_total // FINISHED_SHARE) if item_share_lists else 0
+        rewatches = max(0, completed_watches - 1)
     else:
-        repeats = Counter(row.item_id or row.title for row in finished_rows)
-        rewatches = sum(count - 1 for count in repeats.values() if count > 1)
+        completed_episodes = {
+            key: int(sum(values) // FINISHED_SHARE)
+            for key, values in item_share_lists.items()
+            if sum(values) >= FINISHED_SHARE
+        }
+        rewatches = sum(count - 1 for count in completed_episodes.values() if count > 1)
 
     status = "unknown"
-    if finished_rows:
+    if finished_items:
         status = "finished"
     elif counted:
         last_share = _finish_share(counted[-1])
@@ -1018,7 +1042,7 @@ def _title_stats(
         "sessions": len(counted),
         "tiny_sessions": sum(1 for row in rows if row.is_tiny),
         "autoplay_sessions": sum(1 for row in counted if row.is_autoplay),
-        "share_finished": round(max(shares), 3) if shares else None,
+        "share_finished": round(max(item_totals.values()), 3) if item_totals else None,
         "finished_sessions": len(finished_rows),
         "rewatches": rewatches,
         "status": status,

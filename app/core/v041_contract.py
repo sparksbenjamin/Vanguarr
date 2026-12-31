@@ -7,9 +7,10 @@ keys and timestamps match.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 
 VIEWING_SCHEMA = "vanguarr.v041.viewing.v1"
 FACTS_SCHEMA = "vanguarr.v041.facts.v1"
@@ -54,6 +55,26 @@ def v041_timestamp(value: datetime | None) -> str | None:
     if value is None:
         return None
     return value.replace(microsecond=0).isoformat(sep="T") + "Z"
+
+
+def v041_share_sum(values: Iterable[Any]) -> float | None:
+    """Sum finish shares of separate sittings of one item, capped at 1.0."""
+    total = 0.0
+    seen = False
+    for raw in values:
+        if raw in (None, ""):
+            continue
+        try:
+            share = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(share):
+            continue
+        seen = True
+        total += max(0.0, min(1.0, share))
+    if not seen:
+        return None
+    return round(min(1.0, total), 3)
 
 
 def v041_parse_timestamp(value: Any) -> datetime | None:

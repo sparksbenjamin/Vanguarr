@@ -160,6 +160,10 @@ recordings otherwise) with Jellyfin's own played history, fetched in full throug
 hardened paging the profiles use. A Jellyfin history row is dropped when a session for the same
 person and item already covers it (started within 24 hours of the row's `LastPlayedDate`);
 history plays without a session are kept so plays from before the plugin history still count.
+When a history row merges into a session, its `Played=true` proof is kept: that session/item is
+finished (`finish_share` 1.0 for the item) even if the sitting was shorter than the runtime.
+Separate sittings of the same item add up (capped at 1.0) in the recipe, the viewing record and
+the judge; a real 20% drop that Jellyfin does not mark `Played` stays dropped.
 Jellyfin `Series` rows are ignored because episodes carry the plays. Phantom plays are dropped:
 Jellyfin reports Gelato titles without loaded episodes as `Played=true` with `PlayCount=0` and
 no `LastPlayedDate` (and no session), which is not a play - such rows never become events and
