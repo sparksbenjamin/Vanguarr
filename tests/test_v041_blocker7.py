@@ -272,6 +272,10 @@ def test_switch_to_recipe_refreshes_right_away_and_switch_back_rebuilds_legacy(t
             self.launched.append(("viewing_record", None, source))
             return True, "queued"
 
+        def launch_library_sync(self, *, source: str = "manual"):
+            self.launched.append(("library_sync", None, source))
+            return True, "queued"
+
     runner = FakeRunner()
     message = v041_lists.react_to_scoring_version_change(
         harness.service, runner, "baseline", "v041_recipe"
@@ -305,8 +309,12 @@ def test_settings_save_switches_the_recipe_and_back(tmp_path, monkeypatch) -> No
 
     with TestClient(main_module.app) as client:
         app = main_module.app
+        fresh_scoring = str(main_module.current_settings(app, force=True).scoring_version or "baseline")
+        # A fresh install now starts on the recipe: put this app on baseline first so the
+        # switch to the recipe and back is exercised.
+        app.state.settings.manager.save_settings({"scoring_version": "baseline"}, [])
         settings = main_module.current_settings(app, force=True)
-        original_scoring = str(settings.scoring_version or "baseline")
+        original_scoring = "baseline"
         runner = app.state.background_runner
         launches: list[tuple[str, Any]] = []
         monkeypatch.setattr(
@@ -367,13 +375,20 @@ def test_settings_save_switches_the_recipe_and_back(tmp_path, monkeypatch) -> No
             assert ("stremio_catalog", "settings_switch") in launches
             assert main_module.current_settings(app, force=True).scoring_version == original_scoring
         finally:
-            app.state.settings.manager.save_settings({"scoring_version": original_scoring}, [])
+            app.state.settings.manager.save_settings({"scoring_version": fresh_scoring}, [])
             main_module.apply_runtime_settings(app, force=True)
 
 
-def test_legacy_stremio_path_applies_the_parental_filter_for_baseline_users(tmp_path) -> None:
-    harness = Harness(tmp_path, recipe=False, stremio_catalog_min_score=0.0, tmdb_candidate_enrichment_limit=0)
-    assert harness.settings.scoring_version == "baseline"
+@pytest.mark.parametrize("recipe", [False, True])
+def test_legacy_stremio_path_applies_the_parental_filter_while_lists_are_written(
+    tmp_path, recipe
+) -> None:
+    harness = Harness(tmp_path, recipe=recipe, stremio_catalog_min_score=0.0, tmdb_candidate_enrichment_limit=0)
+    assert harness.settings.scoring_version == ("v041_recipe" if recipe else "baseline")
+    if recipe:
+        # Recipe active but the first fill is incomplete (import not confirmed): the older
+        # writer still writes the Stremio lists meanwhile.
+        assert v041_lists.recipe_owns_lists(harness.service) is False
 
     child_policy = {"MaxParentalRating": 13}
     harness.jf.users[0]["Policy"] = dict(child_policy)
@@ -465,7 +480,7 @@ def test_legacy_stremio_path_applies_the_parental_filter_for_baseline_users(tmp_
             False,
         )
 
-    def ranked_candidates(candidates: list[dict], *, profile_summary: dict) -> list[dict]:
+    def ranked_candidates(candidates: list[dict], *, profile_summary: dict, **_kwargs) -> list[dict]:
         ranked: list[dict] = []
         for candidate in candidates:
             enriched = dict(candidate)
@@ -509,9 +524,16 @@ def test_legacy_stremio_path_applies_the_parental_filter_for_baseline_users(tmp_
     ]
 
 
-def test_legacy_suggestions_path_applies_the_parental_filter_for_baseline_users(tmp_path) -> None:
-    harness = Harness(tmp_path, recipe=False, suggestions_limit=5)
-    assert harness.settings.scoring_version == "baseline"
+@pytest.mark.parametrize("recipe", [False, True])
+def test_legacy_suggestions_path_applies_the_parental_filter_while_lists_are_written(
+    tmp_path, recipe
+) -> None:
+    harness = Harness(tmp_path, recipe=recipe, suggestions_limit=5)
+    assert harness.settings.scoring_version == ("v041_recipe" if recipe else "baseline")
+    if recipe:
+        # Recipe active but the first fill is incomplete (import not confirmed): the older
+        # writer still writes Suggested For You meanwhile.
+        assert v041_lists.recipe_owns_lists(harness.service) is False
     child_limit = {"MaxParentalRating": 13}
 
     # Library titles (today's suggestions are drawn from the library) with a Jellyfin rating.

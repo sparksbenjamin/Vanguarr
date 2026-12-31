@@ -81,10 +81,10 @@ def test_build_catalog_definitions_handles_household_collision() -> None:
 
 def test_build_manifest_lists_catalogs_and_declares_skip() -> None:
     definitions = stremio.build_catalog_definitions(["Emily"], include_household=False)
-    manifest = stremio.build_manifest(version="0.2.2", catalog_definitions=definitions)
+    manifest = stremio.build_manifest(version="1.0.0", catalog_definitions=definitions)
 
     assert manifest["id"] == stremio.ADDON_ID
-    assert manifest["version"] == "0.2.2"
+    assert manifest["version"] == "1.0.0"
     assert manifest["resources"] == ["catalog"]
     assert manifest["types"] == ["movie", "series"]
     assert manifest["behaviorHints"] == {"configurable": False}
@@ -279,7 +279,7 @@ def test_stremio_catalog_payloads_filter_blend_and_paginate() -> None:
         )
         session.commit()
 
-    manifest = service.stremio_manifest(version="0.2.2")
+    manifest = service.stremio_manifest(version="1.0.0")
     catalog_ids = {(catalog["type"], catalog["id"]) for catalog in manifest["catalogs"]}
     assert ("movie", "vanguarr-alice-movies") in catalog_ids
     assert ("series", "vanguarr-alice-shows") in catalog_ids
@@ -312,7 +312,7 @@ def test_stremio_manifest_omits_household_when_disabled() -> None:
         session.add(_catalog_item("alice"))
         session.commit()
 
-    manifest = service.stremio_manifest(version="0.2.2")
+    manifest = service.stremio_manifest(version="1.0.0")
     catalog_ids = [catalog["id"] for catalog in manifest["catalogs"]]
 
     assert "vanguarr-all-movies" not in catalog_ids
@@ -327,7 +327,7 @@ def test_stremio_manifest_publishes_only_household_by_default() -> None:
         session.add(_catalog_item("bob", imdb_id="tt0816692", title="Interstellar"))
         session.commit()
 
-    manifest = service.stremio_manifest(version="0.2.2")
+    manifest = service.stremio_manifest(version="1.0.0")
     catalog_ids = [catalog["id"] for catalog in manifest["catalogs"]]
 
     assert catalog_ids == ["vanguarr-all-movies", "vanguarr-all-shows"]

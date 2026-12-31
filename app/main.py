@@ -299,9 +299,10 @@ async def lifespan(app: FastAPI):
     background_runner = BackgroundEngineRunner(service)
     recovered_task_runs = service.recover_interrupted_tasks()
     try:
-        from app.core.v041_lists import kickoff_fill_if_pending
+        from app.core.v041_lists import kickoff_fill_if_pending, kickoff_library_sync_if_empty
 
         kickoff_fill_if_pending(service, background_runner)
+        kickoff_library_sync_if_empty(service, background_runner, source="startup")
     except Exception:  # noqa: BLE001 - the first-fill kickoff must never block startup
         logging.getLogger("vanguarr").exception("V-041 first-fill kickoff failed")
     scheduler = EngineScheduler(live_settings, service, background_runner)
@@ -739,6 +740,7 @@ async def settings_save(request: Request) -> RedirectResponse:
     new_scoring_version = str(
         getattr(current_settings(request.app, force=True), "scoring_version", "baseline") or "baseline"
     )
+    saved_message = f"Saved {settings_page_def.title.lower()} settings."
     switch_message = ""
     try:
         from app.core.v041_lists import react_to_scoring_version_change
@@ -751,10 +753,32 @@ async def settings_save(request: Request) -> RedirectResponse:
         )
     except Exception:  # noqa: BLE001 - a failed rebuild kickoff must not fail the save
         logging.getLogger("vanguarr").exception("Scoring version switch kickoff failed")
-
-    saved_message = f"Saved {settings_page_def.title.lower()} settings."
     if switch_message:
         saved_message = f"{saved_message} {switch_message}"
+
+    # Jellyfin entered on the settings page later (fresh install): index the empty library now
+    # instead of waiting for the next cron run.
+    try:
+        from app.core.v041_lists import (
+            kickoff_library_sync_if_empty,
+            kickoff_viewing_record_if_import_pending,
+        )
+
+        started_names = kickoff_library_sync_if_empty(
+            request.app.state.vanguarr,
+            request.app.state.background_runner,
+            source="settings_save",
+        )
+        if started_names:
+            saved_message = f"{saved_message} Library Sync started for the empty library."
+            kickoff_viewing_record_if_import_pending(
+                request.app.state.vanguarr,
+                request.app.state.background_runner,
+                source="settings_save",
+            )
+    except Exception:  # noqa: BLE001 - the library kickoff must never fail the save
+        logging.getLogger("vanguarr").exception("Library Sync kickoff after settings save failed")
+
     return redirect_with_toast(settings_page_def.href, saved_message)
 
 

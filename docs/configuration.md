@@ -97,7 +97,7 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `GLOBAL_EXCLUSIONS` | `No Horror,No Reality TV` | Global guardrails applied to every decision |
-| `SCORING_VERSION` | `baseline` | Production ranking variant: `baseline` keeps today's scoring for every media type; `v040_movies_part3` ranks movies from the six V-040 candidate sources with equal weights and keeps today's scoring for shows; `v041_recipe` selects the V-041 equal-weight six-signal recipe for movies and shows ranked apart (default unchanged until switched). |
+| `SCORING_VERSION` | `v041_recipe` on new installs | Production ranking variant: `baseline` keeps today's scoring for every media type; `v040_movies_part3` ranks movies from the six V-040 candidate sources with equal weights and keeps today's scoring for shows; `v041_recipe` selects the V-041 equal-weight six-signal recipe for movies and shows ranked apart. A fresh install starts on `v041_recipe`; an existing install keeps its stored value (`baseline` unless the operator switches it) so upgrading never changes scoring silently. An explicit `SCORING_VERSION` environment value wins over the fresh-install default, and `baseline` stays selectable for rollback. |
 | `REQUEST_THRESHOLD` | `0.72` | Minimum hybrid confidence required to request |
 | `DECISION_AI_WEIGHT_PERCENT` | `25` | How much the final decision leans on the LLM: 0 is all code, 100 is all AI |
 | `PROFILE_USE_FULL_HISTORY` | `true` | Fetch all available playback history for profile rebuilds, decision runs and suggestions |
@@ -322,7 +322,12 @@ stay untouched). Titles whose name does not say Christmas (Home Alone 1 and 2, E
 The Grinch, It's a Wonderful Life) are caught by their overview-backed keywords. The penalty
 is one documented constant (`OUT_OF_SEASON_PENALTY = 48.0`).
 
-The first fill gates the switch and is a one-time milestone: until every library title has its
+The first fill gates the switch and is a one-time milestone, and it is never complete while
+the library is empty: a fresh install starts Library Sync at startup (or as soon as Jellyfin is
+saved on the settings page) and lists say whether Library Sync is still running, turned off, or
+the media server is not configured yet. A failed first sync retries after a short delay with
+backoff; a library that really is empty and existing filled libraries do no extra syncs.
+The fill milestone details: until every library title has its
 TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback
 Reporting import has caught up, the refresh returns `waiting`, keeps today's lists in place and
 the settings page shows a "V-041 First Fill In Progress" note with the remaining counts. The

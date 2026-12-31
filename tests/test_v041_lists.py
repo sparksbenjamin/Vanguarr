@@ -591,6 +591,7 @@ def test_list_feedback_counts_started_titles_that_had_been_shown(tmp_path) -> No
 
 def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
     harness = Harness(tmp_path)
+    harness.service.tmdb.enabled = True
     harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
     harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
     harness.set_import_state("complete")
@@ -604,6 +605,10 @@ def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
         "facts_pending": 1,
         "details_pending": 0,
         "import_pending": False,
+        "library_empty": False,
+        "library_titles": 1,
+        "library_sync_enabled": True,
+        "media_server_ready": True,
         "completed_at": None,
         "complete": False,
     }
@@ -751,6 +756,32 @@ def test_seasonal_damping_is_on_by_default_for_the_recipe_and_only_wired_through
     assert off.service.get_v041_lists_snapshot()["seasonal_damping_enabled"] is False
 
 
+def test_fresh_install_fill_finishes_and_lists_build_without_history_tmdb_or_model(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.service.tmdb.enabled = False  # no TMDb key
+    harness.service.llm = SimpleNamespace()  # no model configured
+    harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
+    harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
+    harness.set_import_state("complete")
+    # No watch history and no sessions at all.
+
+    fill = v041_lists.fill_status(harness.service)
+    assert fill["facts_pending"] == 0  # TMDb is not configured: nothing to wait for
+    assert fill["details_pending"] == 0
+    assert fill["import_pending"] is False
+    assert fill["complete"] is True
+
+    result = asyncio.run(v041_lists.refresh_v041_lists(harness.service, trigger="fresh"))
+    assert result["status"] == "success"
+    with harness.session_factory() as session:
+        rows = list(session.scalars(select(SuggestedMedia)))
+    assert rows
+    assert all(row.username == "alice" for row in rows)
+    # Every stored list row carries the recipe scoring version.
+    assert all("v041_recipe" in (row.payload_json or "") for row in rows)
+    assert all(row.rank >= 1 for row in rows)
+
+
 def test_kickoff_launches_first_fill_work_only_when_sources_are_ready(tmp_path) -> None:
     class FakeRunner:
         def __init__(self) -> None:
@@ -788,13 +819,16 @@ def test_kickoff_launches_first_fill_work_only_when_sources_are_ready(tmp_path) 
     assert runner.launched == []
 
 
-def test_settings_page_shows_the_first_fill_note_while_pending(tmp_path) -> None:
+def test_settings_page_shows_the_first_fill_note_while_pending(tmp_path, monkeypatch) -> None:
     from sqlalchemy import delete
 
     import app.main as main_module
 
     with TestClient(main_module.app) as client:
         service = main_module.app.state.vanguarr
+        # A configured TMDb is what makes pending facts meaningful (without one nothing could
+        # be fetched, so the fill no longer waits for facts).
+        monkeypatch.setattr(type(service.tmdb), "enabled", property(lambda self: True))
         item_id = "ffffffff-ffff-ffff-ffff-fffffffffff1"
         fact_key = "movie:999999"
         with service.session_scope() as session:
