@@ -204,6 +204,16 @@ the older path keeps working. A refresh for one person only reads that person fr
 for everyone they processed instead of one per person. Switching the scoring version rebuilds the lists immediately -
 with the recipe when switched on, with today's path when switched back.
 
+The code-made reasons shown on the V-041 lists need no model: they name the watched title
+they came from with one line per title, strongest first - "Same franchise as X", then
+"Because you watched Z" (TMDb related or matching themes), then "With `<person>` from Y"
+(top-billed cast first 5, director) or "From the creator of X", then the next reason when
+nothing qualifies. Only really watched titles are named (movies at least half their runtime,
+shows at least 2 episodes), no watched title is named more than 3 times in one person's list
+while another qualifying title exists, and vote counts and ratings are never used
+("Popular in the household" only when nothing better exists, otherwise "Available in your
+library").
+
 Out-of-season Christmas titles are a judged change: the replay variant
 `v041_recipe_seasonal` detects Christmas titles from the stored facts (title, collection or
 genre says Christmas, or the overview says Christmas with a Christmas or holiday/holidays

@@ -652,29 +652,121 @@ def _starter_quality(index: RecipeIndex, position: int) -> float:
     return 0.0
 
 
-def _watched_positions_by_weight(index: RecipeIndex, weights: Sequence[float]) -> list[int]:
-    return sorted(
-        (pos for pos, weight in enumerate(weights) if float(weight or 0.0) > 0.0),
-        key=lambda pos: (-float(weights[pos]), pos),
-    )
+def _eligible_watched_positions(
+    index: RecipeIndex,
+    real_events: Sequence[tuple[float, dict[str, Any], str]],
+    weights: Sequence[float],
+) -> list[int]:
+    """Watched positions that are real plays for naming: movie >=50%, show >=2 episodes."""
+    shares_by_pos: dict[int, list[float]] = defaultdict(list)
+    episodes_by_pos: dict[int, set[str]] = defaultdict(set)
+    for _stamp, event, title_key in real_events:
+        position = index.index_by_key.get(title_key)
+        if position is None:
+            continue
+        share = _event_finish_share(event)
+        if index.media_type_by_index[position] == "movie":
+            if share is not None:
+                shares_by_pos[position].append(share)
+        else:
+            episode_key = str(event.get("episode_key") or event.get("event_id") or "").strip()
+            if episode_key:
+                episodes_by_pos[position].add(episode_key)
+    eligible: list[int] = []
+    for position in range(index.n):
+        if float(weights[position] or 0.0) <= 0.0:
+            continue
+        if index.media_type_by_index[position] == "movie":
+            total = v041_share_sum(shares_by_pos.get(position, []))
+            if total is not None and total >= 0.5:
+                eligible.append(position)
+        elif len(episodes_by_pos.get(position, set())) >= 2:
+            eligible.append(position)
+    return sorted(eligible, key=lambda pos: (-float(weights[pos]), pos))
 
 
 def _recipe_title_name(index: RecipeIndex, position: int) -> str:
     return " ".join(str(index.titles[position].get("title") or "").split()).strip()
 
 
-def _facts_people(facts: dict[str, Any]) -> list[tuple[str, str]]:
-    """Named people in preference order (cast first) as (field, name)."""
-    out: list[tuple[str, str]] = []
-    for field in ("cast_top8", "directors", "creators", "writers"):
+def _role_people(facts: dict[str, Any]) -> dict[str, list[tuple[str, str]]]:
+    """Shared-person facts: top-billed cast (first 5), directors, creators; no writers."""
+    out: dict[str, list[tuple[str, str]]] = {"cast": [], "director": [], "creator": []}
+    cast = facts.get("cast_top8")
+    if isinstance(cast, list):
+        for value in cast[:5]:
+            name = " ".join(str(value or "").split()).strip()
+            if name:
+                out["cast"].append((name.casefold(), name))
+    for field, role in (("directors", "director"), ("creators", "creator")):
         values = facts.get(field)
         if not isinstance(values, list):
             continue
         for value in values:
             name = " ".join(str(value or "").split()).strip()
             if name:
-                out.append((field, name))
+                out[role].append((name.casefold(), name))
     return out
+
+
+def _pick_spread_title(
+    candidates: Sequence[tuple[float, str]],
+    used_title_counts: dict[str, int],
+    eligible_count: int,
+) -> str | None:
+    """Pick the strongest watched title under the 3-per-list spread cap when alternatives exist."""
+    best: dict[str, tuple[float, str]] = {}
+    for quality, title in candidates:
+        title = " ".join(str(title or "").split()).strip()
+        if not title:
+            continue
+        key = title.casefold()
+        if key not in best or quality > best[key][0]:
+            best[key] = (quality, title)
+    if not best:
+        return None
+    ordered = sorted(best.values(), key=lambda item: (-item[0], item[1].casefold()))
+    for _quality, title in ordered:
+        key = title.casefold()
+        if used_title_counts.get(key, 0) < 3:
+            used_title_counts[key] = used_title_counts.get(key, 0) + 1
+            return title
+    if eligible_count <= 1:
+        title = ordered[0][1]
+        key = title.casefold()
+        used_title_counts[key] = used_title_counts.get(key, 0) + 1
+        return title
+    return None
+
+
+def _pick_spread_reason(
+    candidates: Sequence[tuple[float, str, str]],
+    used_title_counts: dict[str, int],
+    eligible_count: int,
+) -> str | None:
+    """Pick a reason keyed by watched title (quality, reason, watched title), with spread."""
+    best: dict[str, tuple[float, str, str]] = {}
+    for quality, reason, watched_title in candidates:
+        watched_title = " ".join(str(watched_title or "").split()).strip()
+        if not watched_title:
+            continue
+        key = watched_title.casefold()
+        if key not in best or quality > best[key][0]:
+            best[key] = (quality, reason, watched_title)
+    if not best:
+        return None
+    ordered = sorted(best.values(), key=lambda item: (-item[0], item[2].casefold(), item[1]))
+    for _quality, reason, watched_title in ordered:
+        key = watched_title.casefold()
+        if used_title_counts.get(key, 0) < 3:
+            used_title_counts[key] = used_title_counts.get(key, 0) + 1
+            return reason
+    if eligible_count <= 1:
+        reason = ordered[0][1]
+        key = ordered[0][2].casefold()
+        used_title_counts[key] = used_title_counts.get(key, 0) + 1
+        return reason
+    return None
 
 
 def _recipe_reasons_for(
@@ -683,67 +775,88 @@ def _recipe_reasons_for(
     weights: Sequence[float],
     signals: dict[str, list[float]],
     watched_positions: Sequence[int],
+    used_title_counts: dict[str, int] | None = None,
+    eligible_count: int = 0,
 ) -> list[str]:
-    """Code-made named reasons: same franchise / shared person / because you watched."""
-    reasons: list[str] = []
+    """One code-made reason, strongest first: franchise, related, shared person, theme.
+
+    Only really-watched titles are offered (movie >=50%, show >=2 episodes), one reason per
+    line with no semicolon chains, and no watched title is named more than 3 times in the
+    person's list while another qualifying title exists. Writers/producers are ignored.
+    """
+    used = used_title_counts if used_title_counts is not None else {}
     shown_title = str(index.titles[position].get("title") or "").strip()
     facts = index.facts[position]
 
+    # 1. Same franchise (only eligible watched titles).
     collection = index.collection_keys[position]
     if collection is not None and float(signals["franchise"][position]) > 0.0:
+        candidates: list[tuple[float, str]] = []
         for watched_pos in watched_positions:
             if watched_pos == position or index.collection_keys[watched_pos] != collection:
                 continue
             name = _recipe_title_name(index, watched_pos)
             if name and name.casefold() != shown_title.casefold():
-                reasons.append(f"Same franchise as {name}")
-                break
+                candidates.append((float(weights[watched_pos]), name))
+        chosen = _pick_spread_title(candidates, used, eligible_count)
+        if chosen:
+            return [f"Same franchise as {chosen}"]
 
-    if float(signals["people"][position]) > 0.0:
-        shown_people = _facts_people(facts)
-        shown_by_name = {name.casefold(): (field, name) for field, name in shown_people}
-        matched_person: tuple[float, int, str, str] | None = None  # (weight, role, person, watched title)
-        for watched_pos in watched_positions:
-            if watched_pos == position:
-                continue
-            for field, name in _facts_people(index.facts[watched_pos]):
-                shown_hit = shown_by_name.get(name.casefold())
-                if shown_hit is None:
-                    continue
-                watched_name = _recipe_title_name(index, watched_pos)
-                if not watched_name or watched_name.casefold() == shown_title.casefold():
-                    continue
-                weight = float(weights[watched_pos])
-                role_rank = 0 if shown_hit[0] == "cast_top8" else 1
-                candidate = (weight, role_rank, name, watched_name)
-                if matched_person is None or (candidate[0], -candidate[1]) > (
-                    matched_person[0],
-                    -matched_person[1],
-                ):
-                    matched_person = (weight, role_rank, name, watched_name)
-        if matched_person is not None:
-            reasons.append(f"With {matched_person[2]} from {matched_person[3]}")
-
+    # 2. Because you watched (TMDb related / recommendation links).
     if float(signals["related, 2 steps"][position]) > 0.0:
-        best: tuple[float, str] | None = None
+        candidates = []
         for watched_pos in watched_positions:
             if watched_pos == position:
                 continue
-            weight = float(index.related_rows[watched_pos].get(position, 0.0))
-            if weight <= 0.0:
+            probability = float(index.related_rows[watched_pos].get(position, 0.0))
+            if probability <= 0.0:
                 continue
             name = _recipe_title_name(index, watched_pos)
-            if not name or name.casefold() == shown_title.casefold():
-                continue
-            score = weight * float(weights[watched_pos])
-            if best is None or score > best[0]:
-                best = (score, name)
-        if best is not None:
-            reasons.append(f"Because you watched {best[1]}")
+            if name and name.casefold() != shown_title.casefold():
+                candidates.append((probability * float(weights[watched_pos]), name))
+        chosen = _pick_spread_title(candidates, used, eligible_count)
+        if chosen:
+            return [f"Because you watched {chosen}"]
 
-    if not reasons and (
+    # 3. Shared person: top-billed cast (first 5), director, or creator.
+    if float(signals["people"][position]) > 0.0:
+        shown_roles = _role_people(facts)
+        shown_maps = {
+            role: {key: name for key, name in people}
+            for role, people in shown_roles.items()
+        }
+        role_weight = {"cast": 1.0, "director": 0.85, "creator": 0.7}
+        candidates_person: list[tuple[float, str, str]] = []
+        for watched_pos in watched_positions:
+            if watched_pos == position:
+                continue
+            watched_name = _recipe_title_name(index, watched_pos)
+            if not watched_name or watched_name.casefold() == shown_title.casefold():
+                continue
+            watched_roles = _role_people(index.facts[watched_pos])
+            best_for_title: tuple[float, str] | None = None
+            for role in ("cast", "director", "creator"):
+                watched_map = {key: name for key, name in watched_roles.get(role, [])}
+                shared = set(shown_maps.get(role, {})) & set(watched_map)
+                for key in sorted(shared):
+                    quality = float(weights[watched_pos]) * role_weight[role]
+                    if role == "creator":
+                        reason = f"From the creator of {watched_name}"
+                    else:
+                        reason = f"With {shown_maps[role][key]} from {watched_name}"
+                    if best_for_title is None or quality > best_for_title[0]:
+                        best_for_title = (quality, reason)
+            if best_for_title is not None:
+                candidates_person.append((best_for_title[0], best_for_title[1], watched_name))
+        chosen_reason = _pick_spread_reason(candidates_person, used, eligible_count)
+        if chosen_reason:
+            return [chosen_reason]
+
+    # 4. Theme match (keywords, genres, overview themes) with a watched title.
+    if (
         float(signals["themes"][position]) > 0.0
         or float(signals["genre mix"][position]) > 0.0
+        or float(signals["description"][position]) > 0.0
     ):
         shown_keywords = {
             str(value).strip().casefold()
@@ -751,7 +864,8 @@ def _recipe_reasons_for(
             if str(value).strip()
         }
         shown_genres = {genre.casefold() for genre in index.genre_labels[position]}
-        best_match: tuple[float, str] | None = None
+        shown_overview = index.overview_docs[position]
+        candidates_theme: list[tuple[float, str]] = []
         for watched_pos in watched_positions:
             if watched_pos == position:
                 continue
@@ -766,28 +880,29 @@ def _recipe_reasons_for(
                 if str(value).strip()
             }
             watched_genres = {genre.casefold() for genre in index.genre_labels[watched_pos]}
-            overlap = len(shown_keywords & watched_keywords) + len(shown_genres & watched_genres)
-            if overlap <= 0:
+            overview_overlap = sum(
+                value * index.overview_docs[watched_pos].get(feature, 0.0)
+                for feature, value in shown_overview.items()
+                if feature in index.overview_docs[watched_pos]
+            )
+            overlap = (
+                2.0 * len(shown_keywords & watched_keywords)
+                + 1.0 * len(shown_genres & watched_genres)
+                + 10.0 * overview_overlap
+            )
+            if overlap <= 0.0:
                 continue
             name = _recipe_title_name(index, watched_pos)
-            if not name or name.casefold() == shown_title.casefold():
-                continue
-            score = float(weights[watched_pos]) * overlap
-            if best_match is None or score > best_match[0]:
-                best_match = (score, name)
-        if best_match is not None:
-            reasons.append(f"Because you watched {best_match[1]}")
+            if name and name.casefold() != shown_title.casefold():
+                candidates_theme.append((float(weights[watched_pos]) * (1.0 + overlap), name))
+        chosen = _pick_spread_title(candidates_theme, used, eligible_count)
+        if chosen:
+            return [f"Because you watched {chosen}"]
 
-    if not reasons:
-        if float(signals["household"][position]) > 0.0:
-            reasons.append("Popular in the household")
-        elif float(signals["themes"][position]) > 0.0:
-            reasons.append("Because you watched titles in your library")
-        elif float(signals["genre mix"][position]) > 0.0:
-            reasons.append("Because you watched titles in your library")
-        else:
-            reasons.append("Available in your library")
-    return reasons
+    # Nothing better exists: neutral household line or plain availability.
+    if float(signals["household"][position]) > 0.0:
+        return ["Popular in the household"]
+    return ["Available in your library"]
 
 
 def _starter_entries(
@@ -1102,7 +1217,15 @@ def score_recipe(
         }
 
     titles_out: list[dict[str, Any]] = []
-    watched_positions = _watched_positions_by_weight(index, weights)
+    watched_positions = _eligible_watched_positions(index, real_events, weights)
+    eligible_watched_count = len(
+        {
+            _recipe_title_name(index, pos).casefold()
+            for pos in watched_positions
+            if _recipe_title_name(index, pos)
+        }
+    )
+    used_title_counts: dict[str, int] = {}
     by_media_type: dict[str, list[str]] = defaultdict(list)
     for key in candidate_keys:
         media_type = index.media_type_by_index[index.index_by_key[key]]
@@ -1144,6 +1267,8 @@ def score_recipe(
                 weights,
                 signals,
                 watched_positions,
+                used_title_counts=used_title_counts,
+                eligible_count=eligible_watched_count,
             )
             titles_out.append(
                 {
