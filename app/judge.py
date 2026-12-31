@@ -61,6 +61,7 @@ def _library_candidates(library: list[dict[str, Any]]) -> tuple[list[dict[str, A
         if added_at <= 0:
             missing_added_date += 1
         candidate["_library_added_at"] = added_at
+        candidate["_library_item_id"] = str(item.get("Id") or "").strip()
         candidates.append(candidate)
     candidates.sort(
         key=lambda candidate: (
@@ -367,6 +368,10 @@ def _evaluate_user_period(
     variant: ScoringVariant,
     cutoff_days: int,
     previous_days: int,
+    *,
+    users: list[dict[str, Any]] | None = None,
+    metadata: dict[str, Any] | None = None,
+    movielens: Any = None,
 ) -> dict[str, Any]:
     holdout = _user_holdout(history, cutoff_days, previous_days)
     cutoff = holdout["cutoff"]
@@ -391,7 +396,21 @@ def _evaluate_user_period(
         if _candidate_identity(candidate) not in watched_before
     ]
     profile = variant.build_profile(username, holdout["training_history"], hearts)
-    scored = variant.rank_candidates(profile, eligible)
+    if variant.rank_with_context is not None:
+        context = {
+            "username": username,
+            "history": holdout["training_history"],
+            "full_history": history,
+            "hearts": hearts,
+            "cutoff": cutoff,
+            "users": users or [],
+            "metadata": metadata or {},
+            "movielens": movielens,
+            "library_candidates": available_candidates,
+        }
+        scored = variant.rank_with_context(profile, eligible, context)
+    else:
+        scored = variant.rank_candidates(profile, eligible)
     ranked = _sort_ranked(scored)
     movie_ranked = [pair for pair in ranked if _candidate_identity(pair[0])[0] == "movie"]
     tv_ranked = [pair for pair in ranked if _candidate_identity(pair[0])[0] == "tv"]
@@ -534,6 +553,8 @@ def evaluate_export(
     *,
     variant_names: list[str] | None = None,
     cutoff_days: tuple[int, ...] = DEFAULT_CUTOFF_DAYS,
+    metadata: dict[str, Any] | None = None,
+    movielens: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(export, dict):
         raise ValueError("Export must be a JSON object.")
@@ -584,6 +605,9 @@ def evaluate_export(
                     variant,
                     int(period["cutoff_days"]),
                     int(period["previous_days"]),
+                    users=users_sorted,
+                    metadata=metadata,
+                    movielens=movielens,
                 )
             user_results[username] = period_results
         summary = _aggregate_variant(user_results, periods)
@@ -614,10 +638,18 @@ def evaluate_export_file(
     *,
     variant_names: list[str] | None = None,
     cutoff_days: tuple[int, ...] = DEFAULT_CUTOFF_DAYS,
+    metadata: dict[str, Any] | None = None,
+    movielens: Any = None,
 ) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         export = json.load(handle)
-    return evaluate_export(export, variant_names=variant_names, cutoff_days=cutoff_days)
+    return evaluate_export(
+        export,
+        variant_names=variant_names,
+        cutoff_days=cutoff_days,
+        metadata=metadata,
+        movielens=movielens,
+    )
 
 
 async def collect_jellyfin_export(client: Any) -> dict[str, Any]:
@@ -692,8 +724,20 @@ def _build_parser() -> argparse.ArgumentParser:
             "Comma-separated variant names. Known variants: baseline, step1_genre_vocab, "
             "step2_history_decay, step2_halflife_30, step2_halflife_180, step3_separate_tastes, "
             "step4_distinctiveness, combo_1_2, combo_1_2_halflife_30, combo_1_2_halflife_180, "
-            "combo_1_3, combo_1_2_3."
+            "combo_1_3, combo_1_2_3, v040_part3_candidates."
         ),
+    )
+    evaluate_parser.add_argument(
+        "--metadata",
+        type=Path,
+        default=None,
+        help="Optional local TMDb metadata JSON (never bundled in the repo or image).",
+    )
+    evaluate_parser.add_argument(
+        "--movielens",
+        type=Path,
+        default=None,
+        help="Optional local MovieLens similarity JSON mapping liked TMDb ids to candidate similarities.",
     )
     evaluate_parser.add_argument(
         "--cutoffs",
@@ -746,10 +790,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        metadata = None
+        if args.metadata:
+            with args.metadata.open("r", encoding="utf-8") as handle:
+                metadata = json.load(handle)
+        movielens = None
+        if args.movielens:
+            with args.movielens.open("r", encoding="utf-8") as handle:
+                movielens = json.load(handle)
         report = evaluate_export_file(
             args.export,
             variant_names=[name.strip() for name in str(args.variants).split(",") if name.strip()],
             cutoff_days=_parse_cutoffs(args.cutoffs),
+            metadata=metadata,
+            movielens=movielens,
         )
     except Exception as exc:
         print(f"Evaluation failed: {exc}", file=sys.stderr)

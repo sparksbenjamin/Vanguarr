@@ -29,9 +29,12 @@ Evaluate an export:
 python -m app.judge evaluate --export household-export.json --variants baseline
 ```
 
-Optional flags: `--cutoffs 14,30,90` (period boundaries in days) and `--output report.json`.
-Without `--output` the JSON report goes to stdout. The same input always produces the same
-numbers. The exporter requests `DateCreated` for library items and playback history.
+Optional flags: `--cutoffs 14,30,90` (period boundaries in days), `--output report.json`,
+`--metadata metadata.json` (optional local TMDb metadata) and `--movielens similarity.json`
+(optional local MovieLens similarity mapping). Without `--output` the JSON report goes to
+stdout. The same input always produces the same numbers. The exporter requests `DateCreated`
+for library items and playback history. Optional source files are never bundled in the repo or
+image and may be omitted: every variant works without them.
 
 ## Holdout method
 
@@ -95,7 +98,27 @@ history), the 12-play recent window, the global genre cap and the existing `form
 Named variants in `app/core/scoring.py`: `step1_genre_vocab`, `step2_history_decay`,
 `step2_halflife_30`, `step2_halflife_180`, `step3_separate_tastes`,
 `step4_distinctiveness`, `combo_1_2`, `combo_1_2_halflife_30`, `combo_1_2_halflife_180`,
-`combo_1_3` and `combo_1_2_3`. Combination variants are tested to contain the earlier
-behaviours they build on. A variant replaces baseline only where the judge shows a gain,
-behind the `scoring_version` setting added with those steps; the default stays `baseline`
-until the live baseline has been reviewed.
+`combo_1_3`, `combo_1_2_3` and `v040_part3_candidates`. Combination variants are tested to
+contain the earlier behaviours they build on. A variant replaces baseline only where the judge
+shows a gain, behind the `scoring_version` setting added with those steps; the default stays
+`baseline` until the live baseline has been reviewed.
+
+## V-040 candidate sources (part 3)
+
+`v040_part3_candidates` gathers picks from six sources and records `v040_source_scores`,
+`v040_pick_sources` and the weighted `score_breakdown` on every candidate:
+
+* `franchise_cast_theme`: weighted TF-IDF neighbours of liked titles (keywords, cast, crew,
+  collection, genres, overview tokens; degrades to genres/overview without TMDb).
+* `tmdb_recommendations`: TMDb recommendation lists around liked titles and candidates
+  (empty without metadata).
+* `similar_taste_people`: optional MovieLens similarity provider (empty when absent).
+* `household`: titles other people in the export watched before the cutoff.
+* `popular`: vote count/rating popularity.
+* `new`: how recently a title was added to the library.
+
+The judge attaches per-user/per-period context (training history, hearts, all users for the
+household source, cutoff, optional metadata and optional similarity provider) only for variants
+that declare `rank_with_context`. Movies and shows are z-scored separately per media type.
+The part-3 source records provenance on its copy of each candidate; no optional source data or
+household data is stored in the repository or image.

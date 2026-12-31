@@ -24,6 +24,7 @@ from app.core.scoring_distinctiveness import (
 )
 from app.core.scoring_history import build_full_history_decayed_profile, DEFAULT_HALF_LIFE_DAYS
 from app.core.scoring_tastes import build_separate_tastes_profile, rank_separate_tastes_candidates
+from app.core.v040_ranking import rank_part3_candidate_sources, rank_part3_candidates
 from app.core.services import VanguarrService
 
 
@@ -242,6 +243,10 @@ class ScoringVariant:
         [dict[str, Any], list[dict[str, Any]]],
         list[tuple[dict[str, Any], float]],
     ]
+    rank_with_context: Callable[
+        [dict[str, Any], list[dict[str, Any]], dict[str, Any]],
+        list[tuple[dict[str, Any], float]],
+    ] | None = None
 
 
 VARIANTS: dict[str, ScoringVariant] = {
@@ -331,6 +336,17 @@ VARIANTS: dict[str, ScoringVariant] = {
         description="Steps 1+2+3 combined: canonical genres, full-history time decay, separate movie/show taste profiles.",
         build_profile=build_combo_1_2_3,
         rank_candidates=rank_combo_1_2_3,
+    ),
+    "v040_part3_candidates": ScoringVariant(
+        name="v040_part3_candidates",
+        description=(
+            "V-040 part 3: candidate sources (franchise/cast/theme neighbours, TMDb recommendation "
+            "lists, optional MovieLens similar taste, household, popular, new) with equal-part "
+            "z-score ranking and source provenance on every pick."
+        ),
+        build_profile=baseline_build_profile,
+        rank_candidates=rank_part3_candidates,
+        rank_with_context=rank_part3_candidate_sources,
     ),
 }
 
