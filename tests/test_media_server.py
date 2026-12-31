@@ -3,6 +3,7 @@ import asyncio
 from app.api.jellyfin import JellyfinClient, VANGUARR_JELLYFIN_PLUGIN_REPOSITORY_URL
 from app.api.media_server import MediaServerClient
 from app.api.plex import PlexClient
+from app.core.services import VanguarrService
 from app.core.settings import Settings
 
 
@@ -123,6 +124,84 @@ def test_jellyfin_playback_history_fetches_all_pages_when_full_history_enabled()
     assert len(calls) == 2
     assert calls[0]["startIndex"] == 0
     assert calls[1]["startIndex"] == 2
+
+
+def test_jellyfin_items_queries_disable_box_set_collapse_and_normalizer_drops_box_sets() -> None:
+    settings = Settings(
+        jellyfin_base_url="http://jellyfin:8096",
+        jellyfin_api_key="secret-token",
+        profile_use_full_history=True,
+    )
+    client = JellyfinClient(settings)
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    # Shaped like the live library that returned 186 BoxSet rows and 5 Movie rows.
+    box_set_row = {
+        "Id": "boxset-1",
+        "Name": "Alien Collection",
+        "SortName": "Alien Collection",
+        "Type": "BoxSet",
+        "ProviderIds": {"Tmdb": "8091"},
+    }
+    movie_rows = [
+        {
+            "Id": "movie-1",
+            "Name": "Alien",
+            "SortName": "Alien",
+            "Type": "Movie",
+            "Overview": "Crew answers a distress call.",
+            "Genres": ["Horror", "Sci-Fi"],
+            "CommunityRating": 8.4,
+            "ProviderIds": {"Tmdb": "348"},
+            "PremiereDate": "1979-05-25T00:00:00.0000000Z",
+            "ProductionYear": 1979,
+        },
+        {
+            "Id": "movie-2",
+            "Name": "Aliens",
+            "SortName": "Aliens",
+            "Type": "Movie",
+            "Overview": "Return to LV-426.",
+            "Genres": ["Action", "Sci-Fi"],
+            "CommunityRating": 8.4,
+            "ProviderIds": {"Tmdb": "679"},
+            "PremiereDate": "1986-07-18T00:00:00.0000000Z",
+            "ProductionYear": 1986,
+        },
+    ]
+    items_payload = {"Items": [box_set_row, *movie_rows], "TotalRecordCount": 3}
+
+    async def fake_request(method: str, path: str, params=None, **kwargs):
+        calls.append((path, dict(params or {})))
+        return items_payload
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    library_items = asyncio.run(client.get_library_items())
+    history_items = asyncio.run(client.get_playback_history("user-1"))
+    resumable_items = asyncio.run(client.get_resumable_items("user-1"))
+    favorite_items = asyncio.run(client.get_favorite_items("user-1"))
+
+    for items in (library_items, history_items, resumable_items, favorite_items):
+        assert [item["Id"] for item in items] == ["boxset-1", "movie-1", "movie-2"]
+    assert len(calls) == 4
+    for path, params in calls:
+        assert path == "/Items"
+        assert params["collapseBoxSetItems"] == "false"
+        assert "Movie" in str(params["includeItemTypes"])
+
+    sync_payloads = [
+        VanguarrService._library_item_to_sync_payload(item) for item in library_items
+    ]
+    assert sync_payloads[0] is None
+    assert [payload["title"] for payload in sync_payloads[1:] if payload is not None] == [
+        "Alien",
+        "Aliens",
+    ]
+    assert [payload["media_type"] for payload in sync_payloads[1:] if payload is not None] == [
+        "movie",
+        "movie",
+    ]
 
 
 def test_plex_history_items_fetch_all_pages_when_full_history_enabled() -> None:
