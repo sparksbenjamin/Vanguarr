@@ -29,6 +29,7 @@ class SeerClient(BaseAPIClient):
         super().__init__(None)
         self.settings = settings
         self._genre_cache: dict[str, dict[int, str]] = {}
+        self._imdb_cache: dict[tuple[str, int], str | None] = {}
         self._cache_signature: tuple[str, str, int] | None = None
         self._refresh_connection()
 
@@ -50,6 +51,7 @@ class SeerClient(BaseAPIClient):
         signature = (base_url, headers.get("X-Api-Key", ""), settings.candidate_limit)
         if self._cache_signature != signature:
             self._genre_cache.clear()
+            self._imdb_cache.clear()
             self._cache_signature = signature
 
         self._set_connection(base_url, headers=headers)
@@ -82,6 +84,31 @@ class SeerClient(BaseAPIClient):
             detail=f"Connected to Seer API {app_version}.",
             meta={"version": app_version},
         )
+
+    async def get_imdb_id(self, media_type: str, media_id: int) -> str | None:
+        """Resolve a TMDb id to an IMDb id (``tt…``) through the Seer detail endpoints."""
+        self._refresh_connection()
+        if media_type not in {"movie", "tv"}:
+            return None
+
+        key = (media_type, int(media_id))
+        if key in self._imdb_cache:
+            return self._imdb_cache[key]
+
+        payload = await self._request("GET", f"/api/v1/{media_type}/{int(media_id)}")
+        raw_imdb: Any = None
+        if isinstance(payload, dict):
+            raw_imdb = payload.get("imdbId")
+            if not raw_imdb:
+                external_ids = payload.get("externalIds")
+                if isinstance(external_ids, dict):
+                    raw_imdb = external_ids.get("imdbId")
+
+        imdb_id = str(raw_imdb).strip() if raw_imdb else None
+        if imdb_id and not imdb_id.lower().startswith("tt"):
+            imdb_id = None
+        self._imdb_cache[key] = imdb_id
+        return imdb_id
 
     async def get_trending(self, page: int = 1) -> list[dict[str, Any]]:
         payload = await self._request(

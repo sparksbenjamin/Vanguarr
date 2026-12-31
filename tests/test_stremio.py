@@ -194,12 +194,16 @@ def test_refresh_stremio_catalogs_stores_ranked_items() -> None:
     async def fake_list_users():
         return [{"Name": "alice", "Id": "user-1"}]
 
-    async def fake_get_imdb_id(media_type, media_id):
+    async def fake_tmdb_get_imdb_id(media_type, media_id):
+        return None
+
+    async def fake_seer_get_imdb_id(media_type, media_id):
         return {"1396": "tt0903747"}.get(str(media_id))
 
     service._prepare_decision_candidates_for_user = fake_prepare  # type: ignore[method-assign]
     service.media_server = SimpleNamespace(list_users=fake_list_users)
-    service.tmdb = SimpleNamespace(get_imdb_id=fake_get_imdb_id)
+    service.tmdb = SimpleNamespace(get_imdb_id=fake_tmdb_get_imdb_id)
+    service.seer = SimpleNamespace(get_imdb_id=fake_seer_get_imdb_id)
 
     result = asyncio.run(service.refresh_stremio_catalogs())
 
@@ -310,6 +314,26 @@ def test_tmdb_get_imdb_id_uses_external_ids_endpoint_and_caches() -> None:
     assert first == "tt1234567"
     assert second == "tt1234567"
     assert calls == [("GET", "/movie/603/external_ids")]
+
+
+def test_seer_get_imdb_id_reads_movie_and_tv_details() -> None:
+    from app.api.seer import SeerClient
+
+    client = SeerClient(Settings(seer_base_url="http://seer.test", seer_api_key="test-key"))
+    calls: list[str] = []
+
+    async def fake_request(method: str, path: str, **kwargs: object) -> dict[str, object]:
+        calls.append(path)
+        if path == "/api/v1/movie/603":
+            return {"imdbId": "tt0133093"}
+        return {"externalIds": {"imdbId": "tt0903747"}}
+
+    client._request = fake_request  # type: ignore[method-assign]
+
+    assert asyncio.run(client.get_imdb_id("movie", 603)) == "tt0133093"
+    assert asyncio.run(client.get_imdb_id("movie", 603)) == "tt0133093"
+    assert asyncio.run(client.get_imdb_id("tv", 1396)) == "tt0903747"
+    assert calls == ["/api/v1/movie/603", "/api/v1/tv/1396"]
 
 
 def test_stremio_http_endpoints_serve_manifest_and_catalog() -> None:

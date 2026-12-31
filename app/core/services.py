@@ -3117,17 +3117,25 @@ class VanguarrService:
         tmdb_id = self._candidate_tmdb_id(candidate)
         if tmdb_id is None or media_type not in stremio_catalog.MEDIA_TYPE_TO_STREMIO_TYPE:
             return None
-        try:
-            resolved = await self.tmdb.get_imdb_id(media_type, tmdb_id)
-        except Exception:
-            logger.warning(
-                "Stremio catalog could not resolve an IMDb id for %s/%s via TMDb.",
-                media_type,
-                tmdb_id,
-                exc_info=True,
-            )
-            return None
-        return stremio_catalog.normalize_imdb_id(resolved)
+        for client_name, client in (("TMDb", self.tmdb), ("Seer", self.seer)):
+            lookup = getattr(client, "get_imdb_id", None)
+            if lookup is None:
+                continue
+            try:
+                resolved = await lookup(media_type, tmdb_id)
+            except Exception:
+                logger.warning(
+                    "Stremio catalog could not resolve an IMDb id for %s/%s via %s.",
+                    media_type,
+                    tmdb_id,
+                    client_name,
+                    exc_info=True,
+                )
+                continue
+            imdb_id = stremio_catalog.normalize_imdb_id(resolved)
+            if imdb_id:
+                return imdb_id
+        return None
 
     @staticmethod
     def _release_year(value: Any) -> int | None:

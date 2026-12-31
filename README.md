@@ -257,9 +257,10 @@ a Seerr request first.
 * **Household catalog:** a blended top-picks catalog across every profile
   (`vanguarr-all-movies`, `vanguarr-all-shows`).
 * **IMDb-keyed metas:** titles are resolved to IMDb ids (candidate external ids
-  first, then TMDb `external_ids`) because Gelato keys items on IMDb ids.
+  first, then TMDb `external_ids` when TMDb credentials are configured, then
+  the Seer detail endpoints) because Gelato keys items on IMDb ids.
 * **No requests created:** the refresh uses the Decision Engine shortlist but
-  never calls Seer, so it is safe to run with live requests enabled.
+  never creates Seer requests, so it is safe to run with live requests enabled.
 
 ### Wiring it into Gelato
 
