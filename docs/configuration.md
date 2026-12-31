@@ -186,6 +186,11 @@ Session sources, in order:
   Jellyfin's database files are never opened. The request shape and response fields (`colums`,
   `results`, `message`) come from the plugin source
   (`Jellyfin.Plugin.PlaybackReporting/Api/PlaybackReportingActivityController.cs`).
+  When the plugin answers HTTP 500 `database is locked`, the query is retried once after a
+  short wait; if it is still busy the run is skipped quietly (the task is not marked failed)
+  and the next scheduled run tries again. Real errors (404/401/403/400, other 5xx, malformed
+  data) keep their normal handling, including the active-sessions fallback for an unreachable
+  plugin.
 * **Jellyfin active sessions (fallback).** Without the plugin, each sync polls Jellyfin's
   `/Sessions` feed and accumulates play position into sessions of its own (`source = vanguarr`),
   closing a session when the device stops playing the item.
@@ -280,7 +285,11 @@ a trigger for people already covered by the run in progress is answered without 
 run, other people queue one follow-up pass, and an all-users trigger queues one all-users
 pass. While the first fill is incomplete the older suggestion path keeps working. Switching
 `SCORING_VERSION` to `v041_recipe` refreshes the lists right away; switching back to
-`baseline` rebuilds suggestions and Stremio catalogs with today's path.
+`baseline` rebuilds suggestions and Stremio catalogs with today's path. A refresh for one
+person reads only that person from Jellyfin (their library access and played history);
+everyone else's local sessions still provide household signals. Profile Architect and
+Library Sync each run one recipe refresh at the end for the people they processed, with the
+per-user access reads batched (at most 3 at a time), instead of one refresh per person.
 
 The first fill gates the switch and is a one-time milestone: until every library title has its
 TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback

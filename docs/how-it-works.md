@@ -199,7 +199,9 @@ While the V-041 recipe is active and its first fill is complete, the recipe is t
 writer of the Suggested For You rows and the Stremio catalog rows: suggestion and Stremio
 triggers route to the recipe refresh (for that person or all users, overlapping triggers
 collapse into as few runs as possible) and make no model calls; while the fill is incomplete
-the older path keeps working. Switching the scoring version rebuilds the lists immediately -
+the older path keeps working. A refresh for one person only reads that person from Jellyfin
+(access and played history); Profile Architect and Library Sync each finish with one refresh
+for everyone they processed instead of one per person. Switching the scoring version rebuilds the lists immediately -
 with the recipe when switched on, with today's path when switched back.
 
 Parental limits are enforced before any list is built: for a limited Jellyfin account, titles

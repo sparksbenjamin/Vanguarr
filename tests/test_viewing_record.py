@@ -1,4 +1,5 @@
 import asyncio
+import pytest
 import re
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -600,6 +601,84 @@ def test_fallback_without_playback_reporting_marks_the_import_complete(tmp_path)
     assert result["status"] == "success"
     assert result["detail"]["import_pending"] is False
     assert viewing_record.import_pending(harness.service) is False
+
+
+def test_busy_plugin_query_retries_once_and_recovers(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(viewing_record, "PLUGIN_BUSY_RETRY_SECONDS", 0.0)
+    harness = Harness(tmp_path)
+    harness.jf.plugin_rows.append(plugin_row(1))
+    original = harness.jf.playback_reporting_query
+    calls = {"count": 0}
+
+    async def busy_then_ok(query: str) -> dict:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise ExternalServiceError("Jellyfin returned HTTP 500: database is locked")
+        return await original(query)
+
+    harness.jf.playback_reporting_query = busy_then_ok  # type: ignore[method-assign]
+
+    result = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert result["status"] == "success"
+    assert result["detail"]["plugin"]["imported"] == 1
+    assert calls["count"] == 2  # one busy answer, one retry, then the page was read
+    assert len(harness.rows(PlaybackSession)) == 1
+    tasks = harness.rows(TaskRun, engine="viewing_record")
+    assert tasks[-1].status == "success"
+
+
+def test_busy_plugin_query_twice_skips_quietly_and_next_run_proceeds(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(viewing_record, "PLUGIN_BUSY_RETRY_SECONDS", 0.0)
+    harness = Harness(tmp_path)
+    harness.jf.plugin_rows.append(plugin_row(1))
+    original = harness.jf.playback_reporting_query
+    busy = {"on": True, "calls": 0}
+
+    async def flaky(query: str) -> dict:
+        busy["calls"] += 1
+        if busy["on"]:
+            raise ExternalServiceError("Jellyfin returned HTTP 500: database is locked")
+        return await original(query)
+
+    harness.jf.playback_reporting_query = flaky  # type: ignore[method-assign]
+
+    first = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert first["status"] == "success"
+    assert first["detail"]["busy_skipped"] is True
+    assert busy["calls"] == 2  # the original attempt and exactly one retry
+    assert harness.rows(PlaybackSession) == []
+    assert harness.jf.session_calls == 0  # a busy answer does not fall back to Sessions
+    tasks = harness.rows(TaskRun, engine="viewing_record")
+    assert tasks[-1].status == "success"  # never reported as failed
+    assert "busy" in (tasks[-1].summary or "").lower()
+
+    # The next scheduled run proceeds normally once the plugin answers again.
+    busy["on"] = False
+    second = harness.run(datetime(2026, 12, 31, 12, 5, 0))
+    assert second["status"] == "success"
+    assert second["detail"].get("busy_skipped") is None
+    assert second["detail"]["plugin"]["imported"] == 1
+    assert len(harness.rows(PlaybackSession)) == 1
+
+
+def test_non_busy_plugin_errors_keep_their_behaviour(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.jf.plugin_available = False  # HTTP 404: keeps the Sessions fallback
+    result = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert result["status"] == "success"
+    assert harness.jf.session_calls == 1
+
+    harness2 = Harness(tmp_path / "other")
+    harness2.jf.plugin_rows.append(plugin_row(1))
+
+    async def server_error(query: str) -> dict:
+        raise ExternalServiceError("Jellyfin returned HTTP 500: internal server error")
+
+    harness2.jf.playback_reporting_query = server_error  # type: ignore[method-assign]
+    with pytest.raises(ExternalServiceError):
+        harness2.run(datetime(2026, 12, 31, 12, 0, 0))
+    tasks = harness2.rows(TaskRun, engine="viewing_record")
+    assert tasks[-1].status == "failed"
 
 
 def test_autoplay_chains_are_flagged(tmp_path) -> None:

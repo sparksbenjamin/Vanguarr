@@ -256,12 +256,18 @@ async def build_merged_viewing(
     service: Any,
     *,
     usernames: list[str] | None = None,
+    history_usernames: list[str] | None = None,
     now: datetime | None = None,
     include_history: bool = True,
     diagnostics: dict[str, Any] | None = None,
     client: Any = None,
 ) -> dict[str, Any]:
-    """Contract section 3: merged per-user events (sessions + deduped Jellyfin played history)."""
+    """Contract section 3: merged per-user events (sessions + deduped Jellyfin played history).
+
+    ``history_usernames`` limits which people's Jellyfin played history is read: local
+    PlaybackSession rows for everyone are always loaded (so household signals stay complete),
+    but a refresh for one person only asks Jellyfin about that person.
+    """
     current = now or datetime.utcnow()
     settings = _settings_of(service)
     diag = diagnostics if diagnostics is not None else {}
@@ -323,6 +329,9 @@ async def build_merged_viewing(
             if isinstance(entry, dict) and str(entry.get("Name") or "").strip()
         }
         targets = sorted(set(wanted) | set(session_users))
+        if history_usernames is not None:
+            history_scope = {str(name).strip() for name in history_usernames if str(name or "").strip()}
+            targets = [person for person in targets if person in history_scope]
         for person in targets:
             user_id = user_ids.get(person)
             if not user_id:
