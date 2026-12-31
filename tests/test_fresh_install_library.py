@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from urllib.parse import parse_qs, unquote_plus, urlparse
 from test_v041_lists import ALICE_ID, MOVIE_OWNED, Harness, fake_scorer
 
 from app.core import background_runner, v041_lists
@@ -239,3 +241,58 @@ def test_settings_save_kicks_library_sync_when_the_media_server_is_saved(tmp_pat
         response = client.post("/settings/save", data=form, follow_redirects=False)
         assert response.status_code == 303
         assert "settings_save" in calls
+
+
+def test_settings_save_toast_names_the_library_sync_with_the_kickoff_path_live(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Real route: POST /settings/save with the real kickoff path, asserting the toast text.
+
+    A broad except around the kickoff swallowed an UnboundLocalError before; this asserts the
+    observable redirect message, not only that the kickoff call happened.
+    """
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    with TestClient(main_module.app) as client:
+        app = main_module.app
+        runner = app.state.background_runner
+        launches: list[str] = []
+        monkeypatch.setattr(
+            main_module,
+            "apply_runtime_settings",
+            lambda app_arg, *, force=False: main_module.current_settings(app_arg, force=force),
+        )
+        # Keep the kickoff decision itself live (library_sync_needed / kickoff function), only
+        # controlling the underlying state and the runner side effect.
+        monkeypatch.setattr(v041_lists, "_library_title_count", lambda service: 0)
+        monkeypatch.setattr(v041_lists, "_jellyfin_ready", lambda settings: True)
+        monkeypatch.setattr(
+            runner,
+            "launch_library_sync",
+            lambda *, source="manual": (launches.append(source) or (True, "queued")),
+        )
+        app.state.settings.manager.save_settings(
+            {"library_sync_enabled": True}, []
+        )
+        settings = main_module.current_settings(app, force=True)
+        page = main_module.get_settings_page_or_404("tuning")
+        form: dict[str, str] = {"settings_section_slug": "tuning"}
+        for field in page.fields:
+            if field.input_type == "checkbox":
+                if getattr(settings, field.key, False):
+                    form[field.key] = "on"
+                continue
+            form[field.key] = str(getattr(settings, field.key, "") or "")
+
+        with caplog.at_level(logging.ERROR, logger="vanguarr"):
+            response = client.post("/settings/save", data=form, follow_redirects=False)
+        assert response.status_code == 303
+        assert launches == ["settings_save"]
+        query = parse_qs(urlparse(response.headers["location"]).query)
+        toast = unquote_plus(query["toast"][0])
+        assert toast.endswith("Library Sync started for the empty library.")
+        assert toast.startswith(f"Saved {page.title.lower()} settings.")
+        assert "Library Sync kickoff after settings save failed" not in caplog.text
+        assert "UnboundLocalError" not in caplog.text

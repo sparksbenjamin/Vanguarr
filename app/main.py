@@ -740,6 +740,7 @@ async def settings_save(request: Request) -> RedirectResponse:
     new_scoring_version = str(
         getattr(current_settings(request.app, force=True), "scoring_version", "baseline") or "baseline"
     )
+    saved_message = f"Saved {settings_page_def.title.lower()} settings."
     switch_message = ""
     try:
         from app.core.v041_lists import react_to_scoring_version_change
@@ -752,6 +753,8 @@ async def settings_save(request: Request) -> RedirectResponse:
         )
     except Exception:  # noqa: BLE001 - a failed rebuild kickoff must not fail the save
         logging.getLogger("vanguarr").exception("Scoring version switch kickoff failed")
+    if switch_message:
+        saved_message = f"{saved_message} {switch_message}"
 
     # Jellyfin entered on the settings page later (fresh install): index the empty library now
     # instead of waiting for the next cron run.
@@ -768,9 +771,6 @@ async def settings_save(request: Request) -> RedirectResponse:
     except Exception:  # noqa: BLE001 - the library kickoff must never fail the save
         logging.getLogger("vanguarr").exception("Library Sync kickoff after settings save failed")
 
-    saved_message = f"Saved {settings_page_def.title.lower()} settings."
-    if switch_message:
-        saved_message = f"{saved_message} {switch_message}"
     return redirect_with_toast(settings_page_def.href, saved_message)
 
 
