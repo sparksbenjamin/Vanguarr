@@ -259,18 +259,22 @@ numbered scores. With an empty history
 no line may claim watching or liking and popularity boilerplate ("Popular in the household",
 "TMDb favorite") is rejected; the model instead describes what the title is from its facts
 (year, media type, genres, overview). Every quoted, based-on or unquoted library title in
-the line is checked (shown-title words and franchise words of the shown title are fine),
-neutral wording is enforced for shared/limited accounts (no kids/family claims, no other
-usernames, no other person's viewing), and a missing, empty, failed, leaking or unverifiable
-answer leaves the existing code-made reason in place — which itself names the watched title
-when it can ("Same franchise as X", "With `<person>` from Y", "Because you watched Z",
-"From the creator of X") instead of vote counts or ratings. Rejection counts by reason code
-are returned in the task detail and logged per account so failures can be inspected without
-loosening the checks. Verified answers are cached in `list_reason_cache` by title plus reason
-inputs (facts, score parts, offered watched titles, model, prompt version), so a daily run
-asks the model only for new list entries or titles whose inputs changed; the original
-code-made reason is kept in the stored payload for stable inputs and fallback. Accounts are
-processed at most 3 at a time. The model limit is 4000 tokens with one logged retry at 8000
+the line is checked (shown-title words and franchise words of the shown title are fine);
+one-word library titles match only when quoted or capitalized in the middle of a sentence
+and not part of the shown title or a capitalized name in its overview, so ordinary words
+like If, Up, Home and Family do not reject good lines, while longer titles stay strict. The
+matched title is logged in `matched_titles`. Neutral wording is enforced for shared/limited
+accounts (no kids/family claims, no other usernames, no other person's viewing), and a
+missing, empty, failed, leaking or unverifiable answer leaves the existing code-made reason
+in place — which itself names the watched title when it can ("Same franchise as X", "With
+`<person>` from Y", "Because you watched Z", "From the creator of X") instead of vote counts
+or ratings. Rejection counts by reason code are returned in the task detail and logged per
+account so failures can be inspected without loosening the checks. Verified answers are
+cached in `list_reason_cache` by title plus reason inputs (facts, score parts, offered watched
+titles, model, prompt version), so a daily run asks the model only for new list entries or
+titles whose inputs changed; rejected lines for the same inputs are remembered for 7 days
+instead of being asked daily. The original code-made reason is kept in the stored payload for
+stable inputs and fallback. Accounts are processed at most 3 at a time. The model limit is 4000 tokens with one logged retry at 8000
 when the answer is empty. The pass updates only reasons (the SuggestedMedia `reasoning` column
 and Stremio payload `reason`) and never changes list order, membership or the refresh's
 timing.

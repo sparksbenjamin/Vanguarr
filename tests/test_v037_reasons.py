@@ -8,7 +8,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core import v037_reasons
 from app.core.db import Base
-from app.core.models import LibraryFact, LibraryMedia, PlaybackSession, StremioCatalogItem, SuggestedMedia
+from app.core.models import LibraryFact, LibraryMedia, ListReasonCache, PlaybackSession, StremioCatalogItem, SuggestedMedia
 from app.core.services import VanguarrService
 from app.core.settings import DB_MANAGED_SETTING_FIELDS, Settings
 from app.core.v041_scoring import title_key_for
@@ -229,8 +229,15 @@ class Harness:
             session.execute(query)
             session.commit()
 
-    def run(self):
-        return asyncio.run(self.service.run_list_reasons(now=datetime(2026, 1, 10, 0, 0, 0)))
+    def clear_reason_cache(self) -> None:
+        with self.session_factory() as session:
+            session.execute(delete(ListReasonCache))
+            session.commit()
+
+    def run(self, now=None):
+        return asyncio.run(
+            self.service.run_list_reasons(now=now or datetime(2026, 1, 10, 0, 0, 0))
+        )
 
     def suggested(self) -> list[SuggestedMedia]:
         with self.session_factory() as session:
@@ -315,6 +322,7 @@ def test_list_reasons_rejects_unwatched_quoted_or_leaking_reasons(tmp_path) -> N
             }
         )
 
+    harness.clear_reason_cache()
     harness.llm.answer_fn = quoted_unwatched
     harness.run()
     assert {row.reasoning for row in harness.suggested()} == {
@@ -337,6 +345,7 @@ def test_list_reasons_rejects_unwatched_quoted_or_leaking_reasons(tmp_path) -> N
                 }
             )
 
+        harness.clear_reason_cache()
         harness.llm.answer_fn = leaking
         harness.run()
         assert {row.reasoning for row in harness.suggested()} == {
@@ -549,6 +558,7 @@ def test_empty_history_never_claims_watching_or_liking(tmp_path) -> None:
             }
         )
 
+    harness.clear_reason_cache()
     harness.llm.answer_fn = popular_boilerplate
     result = harness.run()
     assert result["detail"]["decorated"] == 0
@@ -573,6 +583,7 @@ def test_empty_history_never_claims_watching_or_liking(tmp_path) -> None:
             }
         )
 
+    harness.clear_reason_cache()
     harness.llm.answer_fn = describes_title
     result = harness.run()
     assert result["detail"]["decorated"] == 2
@@ -891,6 +902,7 @@ def test_model_takes_the_watched_title_the_builtin_reason_chose(tmp_path) -> Non
             )
         return json.dumps({"reasons": out})
 
+    harness.clear_reason_cache()
     harness.llm.answer_fn = right_leads
     result = harness.run()
     rows = {row.title: row for row in harness.suggested()}
@@ -963,3 +975,134 @@ def test_model_keeps_builtin_watched_title_spread_cap_of_three(tmp_path) -> None
         assert row.reasoning.startswith(f"Because you watched {chosen}:")
         counts[chosen] = counts.get(chosen, 0) + 1
     assert counts == {"Heat": 3, "Other Film": 1}
+
+
+def test_one_word_library_titles_only_match_quoted_or_capitalized_mid_sentence() -> None:
+    validate = v037_reasons.validate_reason
+    detail_validate = v037_reasons._validate_reason_detail
+    library = ["If", "Up", "Home", "Family", "Secret Library Film"]
+    base = {"history_titles": ["Heat"], "library_titles": library, "shown_title": "Heat 2"}
+
+    # Ordinary lowercase words that happen to be one-word titles are allowed.
+    assert validate(
+        {"reason": "Because you watched Heat: it is about home and family.", "based_on_titles": ["Heat"]},
+        **base,
+    ) is not None
+
+    # Quoted one-word titles are still checked as titles.
+    quoted = detail_validate(
+        {"reason": 'Because you watched Heat: it is "Up".', "based_on_titles": ["Heat"]},
+        **base,
+    )
+    assert quoted[0] is None and quoted[1] == "quoted_title_not_watched" and quoted[2] == "Up"
+
+    quoted_lower = detail_validate(
+        {"reason": "Because you watched Heat: it is 'up'.", "based_on_titles": ["Heat"]},
+        **base,
+    )
+    assert quoted_lower[0] is None and quoted_lower[1] == "library_title_not_offered"
+    assert quoted_lower[2] == "Up"
+
+    # A one-word title capitalized in the middle of a sentence is rejected and named in the detail.
+    mid = detail_validate(
+        {"reason": "Because you watched Heat: Home is the heart.", "based_on_titles": ["Heat"]},
+        **base,
+    )
+    assert mid[0] is None and mid[1] == "library_title_not_offered" and mid[2] == "Home"
+
+    # Capitalized at a sentence start is ordinary capitalization, not a title mention.
+    assert validate(
+        {"reason": "Because you watched Heat: it is fun. Home is far.", "based_on_titles": ["Heat"]},
+        **base,
+    ) is not None
+
+    # Part of the shown title or a capitalized name in its overview is allowed.
+    assert validate(
+        {"reason": "Because you watched Heat: Home Alone is fun.", "based_on_titles": ["Heat"]},
+        history_titles=["Heat"], library_titles=library, shown_title="Home Alone",
+    ) is not None
+    assert validate(
+        {"reason": "Because you watched Heat: Home is the heart.", "based_on_titles": ["Heat"]},
+        history_titles=["Heat"], library_titles=library, shown_title="Heat 2",
+        shown_overview="A story about Home.",
+    ) is not None
+
+    # Two-or-more-word titles keep the strict case-insensitive check.
+    multi = detail_validate(
+        {"reason": "Because you watched Heat: it resembles secret library film.", "based_on_titles": ["Heat"]},
+        **base,
+    )
+    assert multi[0] is None and multi[1] == "library_title_not_offered"
+    assert multi[2] == "Secret Library Film"
+
+
+def test_one_word_title_match_logs_matched_title(tmp_path, caplog) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library("home-item", "Home")
+
+    def names_home(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "Because you watched Heat: Home is the heart.",
+                        "based_on_titles": ["Heat"],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = names_home
+    result = harness.run()
+    assert result["detail"]["rejections"].get("library_title_not_offered") == 2
+    assert result["detail"]["matched_titles"] == {"Home": 2}
+    assert "matched_titles" in caplog.text
+    assert "Home" in caplog.text
+    assert {row.reasoning for row in harness.suggested()} == {
+        "matches themes from your viewing",
+        "recommended from titles you watched",
+    }
+
+
+def test_rejected_line_is_remembered_for_seven_days_then_asked_again(tmp_path) -> None:
+    harness = Harness(tmp_path)
+
+    def bad_line(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "Because you watched Heat: rated 8.4 with 11,350 votes.",
+                        "based_on_titles": ["Heat"],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = bad_line
+    start = datetime(2026, 1, 10, 0, 0, 0)
+    first = harness.run(now=start)
+    assert first["detail"]["decorated"] == 0
+    assert first["detail"]["rejected_cached"] == 0
+    assert len(harness.llm.calls) == 1
+
+    second = harness.run(now=start + timedelta(days=1))
+    assert second["detail"]["decorated"] == 0
+    assert second["detail"]["fallback"] == 2
+    assert second["detail"]["rejected_cached"] == 2
+    assert len(harness.llm.calls) == 1
+
+    third = harness.run(now=start + timedelta(days=8))
+    assert third["detail"]["decorated"] == 0
+    assert third["detail"]["rejected_cached"] == 0
+    assert len(harness.llm.calls) == 2
+
+    fourth = harness.run(now=start + timedelta(days=8, hours=1))
+    assert fourth["detail"]["rejected_cached"] == 2
+    assert len(harness.llm.calls) == 2

@@ -23,7 +23,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import select
@@ -49,6 +49,7 @@ MAX_OUTPUT_TOKENS = 4000
 RETRY_MAX_OUTPUT_TOKENS = 8000
 BATCH_SIZE = 8
 MAX_CONCURRENT_USERS = 3
+REJECTED_REASON_CACHE_DAYS = 7
 MAX_REASON_CHARS = 110
 MAX_WATCHED_TITLES = 60
 MAX_OVERVIEW_CHARS = 320
@@ -790,17 +791,54 @@ def _leading_watched_title(reason: str, history_lookup: dict[str, str]) -> str |
     return None
 
 
+def _one_word_library_title_matches(
+    reason: str,
+    title: str,
+    *,
+    shown_title: str,
+    shown_overview: str,
+) -> str | None:
+    """One-word library titles match only capitalized mid-sentence (or quoted earlier)."""
+    shown_norm = _clean_text(shown_title).casefold()
+    if shown_norm and title.casefold() in shown_norm:
+        return None
+    overview = _clean_text(shown_overview)
+    if overview:
+        for match in re.finditer(rf"(?<!\w){re.escape(title)}(?!\w)", overview, re.I):
+            # A capitalized occurrence in the shown overview is a name there; do not reject it.
+            if match.group(0)[:1].isupper():
+                return None
+    if re.search(rf"['\"“”‘’]{re.escape(title)}['\"“”‘’]", reason, re.I):
+        return title
+    for match in re.finditer(rf"(?<!\w){re.escape(title)}(?!\w)", reason, re.I):
+        matched = match.group(0)
+        if not matched[:1].isupper():
+            continue
+        start = match.start()
+        if start <= 0:
+            continue
+        before = reason[:start]
+        if not before.strip():
+            continue
+        prev_char = before.rstrip()[-1]
+        if prev_char in ".!?":
+            continue
+        return matched
+    return None
+
+
 def _contains_library_title(
     reason: str,
     library_titles: Iterable[str],
     *,
     shown_title: str,
     allowed_titles: set[str],
+    shown_overview: str = "",
 ) -> str | None:
     shown_norm = _clean_text(shown_title).casefold()
     for raw_title in library_titles:
         title = _clean_text(raw_title)
-        if len(title) < 3:
+        if not title:
             continue
         key = title.casefold()
         if key == shown_norm or key in allowed_titles:
@@ -808,8 +846,22 @@ def _contains_library_title(
         # Franchise words of the shown title are fine (e.g. "Heat" in "Heat 2").
         if shown_norm and key in shown_norm:
             continue
-        pattern = re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.I)
-        if pattern.search(reason):
+        if len(title.split()) >= 2:
+            if len(title) < 3:
+                continue
+            pattern = re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.I)
+            if pattern.search(reason):
+                return title
+            continue
+        if len(title) < 2:
+            continue
+        matched = _one_word_library_title_matches(
+            reason,
+            title,
+            shown_title=shown_title,
+            shown_overview=shown_overview,
+        )
+        if matched:
             return title
     return None
 
@@ -822,15 +874,16 @@ def _validate_reason_detail(
     library_titles: Iterable[str] = (),
     shown_title: str = "",
     builtin_watched_title: str = "",
-) -> tuple[tuple[str, list[str]] | None, str]:
-    """Validate one model reason; returns ((cleaned reason, based_on_titles) | None, code)."""
+    shown_overview: str = "",
+) -> tuple[tuple[str, list[str]] | None, str, str]:
+    """Validate one model reason; returns ((cleaned reason, based_on_titles) | None, code, detail)."""
     if not isinstance(raw, dict):
-        return None, "invalid_shape"
+        return None, "invalid_shape", ""
     reason = _clean_text(raw.get("reason"))
     if not reason:
-        return None, "empty_reason"
+        return None, "empty_reason", ""
     if len(reason) > MAX_REASON_CHARS:
-        return None, "too_long"
+        return None, "too_long", ""
     history_lookup = {
         str(title).strip().casefold(): str(title).strip()
         for title in history_titles
@@ -840,60 +893,61 @@ def _validate_reason_detail(
     if isinstance(based_raw, str):
         based_raw = [based_raw]
     if not isinstance(based_raw, list):
-        return None, "invalid_based_on"
+        return None, "invalid_based_on", ""
     based: list[str] = []
     for item in based_raw:
         cleaned = _clean_text(item, 160)
         if not cleaned:
             continue
         if cleaned.casefold() not in history_lookup:
-            return None, "based_on_not_watched"
+            return None, "based_on_not_watched", cleaned
         based.append(cleaned)
     # Quoted phrases are treated as named titles and must also be offered history.
     for quoted in _QUOTED.findall(reason):
         if quoted.strip().casefold() not in history_lookup:
-            return None, "quoted_title_not_watched"
+            return None, "quoted_title_not_watched", quoted.strip()
     # Unquoted library titles must be the shown title, offered history, or franchise words
-    # of the shown title.
+    # of the shown title. One-word titles only match capitalized mid-sentence (or quoted).
     blocked = _contains_library_title(
         reason,
         library_titles,
         shown_title=shown_title,
         allowed_titles=set(history_lookup),
+        shown_overview=shown_overview,
     )
     if blocked is not None:
-        return None, "library_title_not_offered"
+        return None, "library_title_not_offered", blocked
     if _RATING_OR_VOTES.search(reason):
-        return None, "rating_or_votes"
+        return None, "rating_or_votes", ""
     lowered = reason.casefold()
     if re.search(r"\b(kids?|children)\s+watched\b|\byour\s+(kids?|children)\b", lowered):
-        return None, "household_leak"
+        return None, "household_leak", ""
     for pattern in NEUTRAL_LEAK_PATTERNS:
         if pattern.search(reason):
-            return None, "household_leak"
+            return None, "household_leak", ""
     for other in other_usernames:
         name = str(other or "").strip()
         if len(name) >= 3 and re.search(rf"\b{re.escape(name)}\b", reason, re.I):
-            return None, "other_username"
+            return None, "other_username", name
     if not history_lookup:
         if based:
-            return None, "based_on_not_watched"
+            return None, "based_on_not_watched", based[0]
         if _EMPTY_CLAIM.search(reason):
-            return None, "empty_history_claim"
+            return None, "empty_history_claim", ""
         if _POPULAR_BOILERPLATE.search(reason):
-            return None, "popular_boilerplate"
-        return (reason, based), "ok"
+            return None, "popular_boilerplate", ""
+        return (reason, based), "ok", ""
     # With real history the line must lead with the watched title, and household
     # boilerplate is not allowed while a better watched-title line is possible.
     if _HOUSEHOLD.search(reason):
-        return None, "household_with_history"
+        return None, "household_with_history", ""
     lead_title = _leading_watched_title(reason, history_lookup)
     if lead_title is None:
-        return None, "missing_watched_lead"
+        return None, "missing_watched_lead", ""
     builtin = _clean_text(builtin_watched_title)
     if builtin and lead_title != builtin.casefold():
-        return None, "wrong_builtin_watched_title"
-    return (reason, based), "ok"
+        return None, "wrong_builtin_watched_title", builtin
+    return (reason, based), "ok", ""
 
 
 def validate_reason(
@@ -904,15 +958,17 @@ def validate_reason(
     library_titles: Iterable[str] = (),
     shown_title: str = "",
     builtin_watched_title: str = "",
+    shown_overview: str = "",
 ) -> tuple[str, list[str]] | None:
     """Validate one model reason; returns (cleaned reason, based_on_titles) or None."""
-    result, _code = _validate_reason_detail(
+    result, _code, _detail = _validate_reason_detail(
         raw,
         history_titles=history_titles,
         other_usernames=other_usernames,
         library_titles=library_titles,
         shown_title=shown_title,
         builtin_watched_title=builtin_watched_title,
+        shown_overview=shown_overview,
     )
     return result
 
@@ -925,6 +981,7 @@ def parse_reason_answer(
     other_usernames: Iterable[str] = (),
     library_titles: Iterable[str] = (),
     rejection_counts: dict[str, int] | None = None,
+    rejection_entries: list[dict[str, str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     counts = rejection_counts if rejection_counts is not None else {}
 
@@ -953,16 +1010,19 @@ def parse_reason_answer(
             reject("unknown_id")
             continue
         answered.add(entry_id)
-        validated, code = _validate_reason_detail(
+        validated, code, detail = _validate_reason_detail(
             item,
             history_titles=history_titles,
             other_usernames=other_usernames,
             library_titles=library_titles,
             shown_title=str(entry.get("title") or ""),
             builtin_watched_title=str(entry.get("_builtin_watched") or ""),
+            shown_overview=str(entry.get("overview") or ""),
         )
         if validated is None:
             reject(code)
+            if rejection_entries is not None:
+                rejection_entries.append({"id": entry_id, "code": code, "detail": detail})
             continue
         reason, based = validated
         accepted[entry_id] = {"reason": reason, "based_on_titles": based}
@@ -1069,19 +1129,47 @@ def _load_reason_cache(service: Any, cache_keys: Sequence[str]) -> dict[str, dic
         return {}
     result: dict[str, dict[str, Any]] = {}
     for row in rows:
-        based = _parse_json(row.based_on_json)
-        if not isinstance(based, list):
-            based = []
+        parsed = _parse_json(row.based_on_json)
+        if isinstance(parsed, dict) and parsed.get("status") == "rejected":
+            result[str(row.cache_key)] = {
+                "status": "rejected",
+                "code": str(parsed.get("code") or ""),
+                "detail": str(parsed.get("detail") or ""),
+                "updated_at": row.updated_at,
+            }
+            continue
+        based = parsed if isinstance(parsed, list) else []
         result[str(row.cache_key)] = {
+            "status": "accepted",
             "reason": str(row.reason or ""),
             "based_on_titles": [str(item) for item in based if str(item or "").strip()],
+            "updated_at": row.updated_at,
         }
     return result
 
 
-def _save_reason_cache(service: Any, records: Sequence[dict[str, Any]]) -> None:
+def _rejected_cache_fresh(updated_at: Any, now: datetime) -> bool:
+    if not isinstance(updated_at, datetime):
+        return False
+    stored = updated_at
+    current = now
+    if stored.tzinfo is not None and current.tzinfo is None:
+        stored = stored.replace(tzinfo=None)
+    elif current.tzinfo is not None and stored.tzinfo is None:
+        current = current.replace(tzinfo=None)
+    age = current - stored
+    return timedelta(0) <= age <= timedelta(days=REJECTED_REASON_CACHE_DAYS)
+
+
+def _save_reason_cache(
+    service: Any,
+    records: Sequence[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> None:
     if not records:
         return
+    timestamp = now or datetime.utcnow()
     try:
         with service.session_scope() as session:
             for record in records:
@@ -1099,11 +1187,24 @@ def _save_reason_cache(service: Any, records: Sequence[dict[str, Any]]) -> None:
                 row.title = str(record.get("title") or "")
                 row.input_hash = cache_key
                 row.model = str(record.get("model") or "")
-                row.reason = str(record.get("reason") or "")
-                row.based_on_json = json.dumps(
-                    list(record.get("based_on_titles") or []),
-                    ensure_ascii=True,
-                )
+                rejection_code = str(record.get("rejection_code") or "")
+                if rejection_code:
+                    row.reason = ""
+                    row.based_on_json = json.dumps(
+                        {
+                            "status": "rejected",
+                            "code": rejection_code,
+                            "detail": str(record.get("rejection_detail") or ""),
+                        },
+                        ensure_ascii=True,
+                    )
+                else:
+                    row.reason = str(record.get("reason") or "")
+                    row.based_on_json = json.dumps(
+                        list(record.get("based_on_titles") or []),
+                        ensure_ascii=True,
+                    )
+                row.updated_at = timestamp
             session.commit()
     except Exception as exc:  # noqa: BLE001 - cache save failure must not lose the run
         logger.warning("List reasons cache save skipped: %s", str(exc)[:160])
@@ -1149,10 +1250,20 @@ async def run_list_reasons(
         task = service._start_task(session, ENGINE)
     task_id = task.id
     detail: dict[str, Any] = {"trigger": trigger_source}
-    counts = {"users": 0, "shown": 0, "decorated": 0, "fallback": 0, "cached": 0, "calls": 0}
+    counts = {
+        "users": 0,
+        "shown": 0,
+        "decorated": 0,
+        "fallback": 0,
+        "cached": 0,
+        "rejected_cached": 0,
+        "calls": 0,
+    }
     total_rejections: dict[str, int] = {}
+    total_matched_titles: dict[str, int] = {}
     completed_users = 0
     status = "success"
+    now_dt = now or datetime.utcnow()
     model_name = _model_name(settings)
     library_context = _load_library_context(service)
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_USERS)
@@ -1195,24 +1306,33 @@ async def run_list_reasons(
             cached_rows = _load_reason_cache(service, list(cache_keys.values()))
             reasons_by_id: dict[str, str] = {}
             missing_entries: list[dict[str, Any]] = []
+            entries_by_id = {str(entry["id"]): entry for entry in entries}
             for entry in entries:
                 entry_id = str(entry["id"])
                 cached = cached_rows.get(cache_keys[entry_id])
                 if cached:
-                    validated, _code = _validate_reason_detail(
-                        cached,
-                        history_titles=offered_global,
-                        other_usernames=other_usernames,
-                        library_titles=library_context.get("known_titles", []),
-                        shown_title=str(entry.get("title") or ""),
-                        builtin_watched_title=str(entry.get("_builtin_watched") or ""),
-                    )
-                    if validated is not None:
-                        reasons_by_id[entry_id] = validated[0]
-                        counts["cached"] += 1
-                        continue
+                    if cached.get("status") == "rejected":
+                        if _rejected_cache_fresh(cached.get("updated_at"), now_dt):
+                            counts["rejected_cached"] += 1
+                            continue
+                    else:
+                        validated, _code, _detail = _validate_reason_detail(
+                            cached,
+                            history_titles=offered_global,
+                            other_usernames=other_usernames,
+                            library_titles=library_context.get("known_titles", []),
+                            shown_title=str(entry.get("title") or ""),
+                            builtin_watched_title=str(entry.get("_builtin_watched") or ""),
+                            shown_overview=str(entry.get("overview") or ""),
+                        )
+                        if validated is not None:
+                            reasons_by_id[entry_id] = validated[0]
+                            counts["cached"] += 1
+                            continue
                 missing_entries.append(entry)
             user_rejections: dict[str, int] = {}
+            user_matched_titles: dict[str, int] = {}
+            user_rejection_entries: list[dict[str, str]] = []
             cache_records: list[dict[str, Any]] = []
             batches = [
                 missing_entries[pos : pos + BATCH_SIZE]
@@ -1235,9 +1355,8 @@ async def run_list_reasons(
                     other_usernames=other_usernames,
                     library_titles=library_context.get("known_titles", []),
                     rejection_counts=user_rejections,
+                    rejection_entries=user_rejection_entries,
                 )
-                if not accepted:
-                    continue
                 for entry in batch:
                     entry_id = str(entry["id"])
                     value = accepted.get(entry_id)
@@ -1255,15 +1374,37 @@ async def run_list_reasons(
                             "based_on_titles": value.get("based_on_titles", []),
                         }
                     )
-            if user_rejections:
+            for rejection in user_rejection_entries:
+                entry_id = str(rejection.get("id") or "")
+                entry = entries_by_id.get(entry_id)
+                if entry is None:
+                    continue
+                cache_records.append(
+                    {
+                        "cache_key": cache_keys[entry_id],
+                        "title_key": entry_id,
+                        "media_type": str(entry.get("media_type") or ""),
+                        "title": str(entry.get("title") or ""),
+                        "model": model_name,
+                        "rejection_code": str(rejection.get("code") or ""),
+                        "rejection_detail": str(rejection.get("detail") or ""),
+                    }
+                )
+                detail_title = str(rejection.get("detail") or "").strip()
+                if detail_title:
+                    user_matched_titles[detail_title] = user_matched_titles.get(detail_title, 0) + 1
+            if user_rejections or user_matched_titles:
                 logger.warning(
-                    "List reasons rejection counts user=%s counts=%s",
+                    "List reasons rejection counts user=%s counts=%s matched_titles=%s",
                     username,
                     json.dumps(user_rejections, sort_keys=True),
+                    json.dumps(user_matched_titles, sort_keys=True),
                 )
                 for code, count in user_rejections.items():
                     total_rejections[code] = total_rejections.get(code, 0) + int(count)
-            _save_reason_cache(service, cache_records)
+                for title, count in user_matched_titles.items():
+                    total_matched_titles[title] = total_matched_titles.get(title, 0) + int(count)
+            _save_reason_cache(service, cache_records, now=now_dt)
             suggested_updates: dict[int, str] = {}
             stremio_updates: dict[int, str] = {}
             for entry in entries:
@@ -1294,7 +1435,12 @@ async def run_list_reasons(
                 progress_current=completed_users,
                 progress_total=len(names),
                 current_label=username[:120],
-                detail_payload={**detail, **counts, "rejections": dict(total_rejections)},
+                detail_payload={
+                    **detail,
+                    **counts,
+                    "rejections": dict(total_rejections),
+                    "matched_titles": dict(total_matched_titles),
+                },
             )
 
     try:
@@ -1303,7 +1449,8 @@ async def run_list_reasons(
         summary = (
             f"List reasons: {counts['decorated']} decorated ({counts['cached']} cached), "
             f"{counts['fallback']} kept code-made reason(s) across {counts['users']} account(s), "
-            f"{counts['calls']} model call(s), {rejected_total} rejected."
+            f"{counts['calls']} model call(s), {rejected_total} rejected, "
+            f"{counts['rejected_cached']} recent rejection(s) remembered."
         )
         service._update_task(
             task_id,
@@ -1312,7 +1459,12 @@ async def run_list_reasons(
             progress_current=counts["users"],
             progress_total=len(names),
             current_label="",
-            detail_payload={**detail, **counts, "rejections": dict(total_rejections)},
+            detail_payload={
+                **detail,
+                **counts,
+                "rejections": dict(total_rejections),
+                "matched_titles": dict(total_matched_titles),
+            },
             finished=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -1323,14 +1475,24 @@ async def run_list_reasons(
             status="failed",
             summary=summary,
             current_label="",
-            detail_payload={**detail, **counts, "rejections": dict(total_rejections)},
+            detail_payload={
+                **detail,
+                **counts,
+                "rejections": dict(total_rejections),
+                "matched_titles": dict(total_matched_titles),
+            },
             finished=True,
         )
         raise
     return {
         "status": status,
         "summary": summary,
-        "detail": {**detail, **counts, "rejections": dict(total_rejections)},
+        "detail": {
+            **detail,
+            **counts,
+            "rejections": dict(total_rejections),
+            "matched_titles": dict(total_matched_titles),
+        },
     }
 
 
