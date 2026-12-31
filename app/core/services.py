@@ -23,7 +23,7 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
-from app.core import heart_requests, library_facts, viewing_record
+from app.core import heart_requests, library_facts, viewing_merge, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
@@ -253,6 +253,45 @@ class VanguarrService:
         """Cached TMDb facts (contract section 4) for scoring/judge/export."""
 
         return library_facts.load_tmdb_facts(self, title_keys)
+
+    async def get_merged_viewing(
+        self,
+        *,
+        now: datetime | None = None,
+        include_history: bool = True,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merged viewing record (contract section 3): sessions plus deduped Jellyfin history."""
+
+        return await viewing_merge.build_merged_viewing(
+            self,
+            now=now,
+            include_history=include_history,
+            diagnostics=diagnostics,
+        )
+
+    async def get_recipe_input(
+        self,
+        username: str,
+        *,
+        now: datetime | None = None,
+        include_history: bool = True,
+    ) -> dict[str, Any]:
+        """Contract section 5 input for one person (library, access, viewing, household, facts)."""
+
+        return await viewing_merge.build_recipe_input(
+            self,
+            username,
+            now=now,
+            include_history=include_history,
+        )
+
+    async def get_judge_export(self, *, now: datetime | None = None, include_history: bool = True) -> dict[str, Any]:
+        """Contract section 6 judge export (in-process)."""
+
+        from app.core.v041_export import build_judge_export
+
+        return await build_judge_export(self, now=now, include_history=include_history)
 
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()

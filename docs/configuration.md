@@ -235,6 +235,21 @@ TMDb ids, first page, up to 20), vote count, vote average and overview.
   `GET /api/settings/library-facts/status` returns the counts (library titles, with facts,
   missing, failed, due, without ids) and the last run.
 
+## Merged Viewing Record And Judge Export
+
+`app/core/viewing_merge.py` builds the V-041 merged viewing record (Playback Reporting sessions
+plus Jellyfin played history, deduplicated within 24 hours per user and item), the per-user
+library access set from Jellyfin's per-user item listing, the profile/global-exclusion blocks,
+and the recipe input for one person. `app/core/v041_export.py` writes the judge export for the
+offline replay:
+
+```bash
+python -m app.core.v041_export [--output PATH] [--no-history]
+```
+
+The default output is `<DATA_DIR>/v041-judge-export.json`; it stays local and is never committed
+or bundled. The shapes are fixed by `.fleet/briefs/V-041-interface.md`.
+
 ## Runtime Data Layout
 
 Mount `./data` to `/data` if you want direct access to runtime artifacts.
