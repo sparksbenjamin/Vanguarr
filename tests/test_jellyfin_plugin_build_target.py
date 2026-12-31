@@ -1,4 +1,7 @@
+import hashlib
+import json
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 
@@ -80,3 +83,32 @@ def test_package_script_builds_and_zips_each_target_with_its_jellyfin_version() 
     assert "targetAbi" in script
     assert "Get-FileHash" in script
     assert "Compress-Archive" in script
+
+
+def _numbers(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def _manifest_versions() -> list[dict[str, str]]:
+    return json.loads((PLUGIN_ROOT / "manifest.json").read_text(encoding="utf-8"))[0]["versions"]
+
+
+def test_manifest_entries_match_their_published_zips() -> None:
+    for entry in _manifest_versions():
+        package = PLUGIN_ROOT / "dist" / entry["sourceUrl"].rsplit("/", 1)[1]
+        assert hashlib.md5(package.read_bytes()).hexdigest() == entry["checksum"], package.name
+        with zipfile.ZipFile(package) as archive:
+            assert archive.namelist() == ["Vanguarr.dll"], package.name
+
+
+def test_each_server_is_offered_its_own_build_first() -> None:
+    # Jellyfin installs the highest version among the entries whose targetAbi is not above the server.
+    for framework, server in (("net9.0", "10.11.3"), ("net10.0", "12.3.0")):
+        fitting = [entry for entry in _manifest_versions() if _numbers(entry["targetAbi"]) <= _numbers(server)]
+        offered = max(fitting, key=lambda entry: _numbers(entry["version"]))
+        built = next(
+            group.findtext("Version")
+            for group in _groups_for(_project().findall("PropertyGroup"), framework)
+            if group.findtext("Version")
+        )
+        assert offered["version"] == built, server

@@ -6,7 +6,7 @@ All notable changes to Vanguarr are tracked here.
 
 ### Changes
 
-* The Jellyfin plugin now ships one build per supported Jellyfin line from the same source: a Jellyfin 10.11 build and a Jellyfin 12.3 build, each packaged as its own zip. Installation on a 10.11 server is unchanged.
+* The Jellyfin plugin now ships one build per supported Jellyfin line from the same source: a Jellyfin 10.11 build and a Jellyfin 12.3 build, each packaged as its own zip. Plugin `1.2.6.0` is the Jellyfin 12.3 build; `1.2.5.0` stays the Jellyfin 10.11 build. Installation on a 10.11 server is unchanged.
 
 ### Fixes
 
