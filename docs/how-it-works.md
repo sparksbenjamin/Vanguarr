@@ -121,6 +121,27 @@ Upgrades: rows indexed before the `on_demand` column existed start as local unti
 
 When the download lands, Jellyfin can hold two items for one title: the on-demand copy that carries the heart and watch progress, and the new local copy. Vanguarr never requests the title again and treats the local copy as already here; the duplicate items themselves are a Jellyfin/Gelato library matter.
 
+## Viewing Record
+
+Before profiles can go beyond the recent-history list Jellyfin exposes, Vanguarr keeps its own
+viewing record. The Playback Reporting plugin stores every playback session on a Jellyfin server
+(user, item, start, seconds, device); when the plugin is installed Vanguarr imports it
+incrementally through the plugin's admin HTTP API, never by reading Jellyfin's database files.
+When the plugin is absent, Vanguarr polls Jellyfin's active sessions and records sessions itself.
+
+The raw rows are cleaned (negative durations, live TV kept separate, autoplay chains and tiny
+sessions flagged) and kept locally for the retention window. From them Vanguarr derives, per
+person and title: first and last watched, minutes, share of the runtime finished, episodes per
+sitting, rewatches, whether a title was finished, paused or dropped, usual viewing hours,
+weekday versus weekend use, and which devices were used. Nothing about the record leaves the
+Vanguarr database.
+
+The same job also records the feedback loop list building needs: every Suggested For You
+snapshot and every Stremio catalog snapshot writes down which titles it showed to which person
+(rank, first and last shown, times shown). When a later session plays one of those titles, the
+play is linked back to the showing. Recording this early matters because a list that was shown
+before recording started can never be reconstructed.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

@@ -69,6 +69,11 @@ SECTION_DESCRIPTIONS: dict[str, str] = {
     "Scheduling": "Control the built-in scheduler and its live cron expressions.",
     "Tuning": "Adjust thresholds, history depth, pool sizing, and recommendation heuristics.",
     "LLM": "Set global LLM defaults that apply across the provider chain.",
+    "Viewing Record": (
+        "Keep a local viewing record per person and title: playback sessions from the Playback "
+        "Reporting plugin when it is installed, or recorded from Jellyfin's active sessions "
+        "otherwise. Raw rows stay in Vanguarr's own database and expire after the retention window."
+    ),
 }
 
 
@@ -654,6 +659,9 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
     settings = current_settings(request.app, force=True)
     library_sync_snapshot = request.app.state.vanguarr.get_library_sync_snapshot()
     request_status_sync_snapshot = request.app.state.vanguarr.get_request_status_sync_snapshot()
+    viewing_record_snapshot = None
+    if settings_page_def.slug == "viewing-record":
+        viewing_record_snapshot = request.app.state.vanguarr.get_viewing_record_snapshot()
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
@@ -670,6 +678,7 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
             "jellyfin_plugin_repository_url": VANGUARR_JELLYFIN_PLUGIN_REPOSITORY_URL,
             "library_sync_snapshot": library_sync_snapshot,
             "request_status_sync_snapshot": request_status_sync_snapshot,
+            "viewing_record_snapshot": viewing_record_snapshot,
         },
     )
 
@@ -818,6 +827,39 @@ async def library_sync_status(request: Request) -> JSONResponse:
                 "last_seen_at": snapshot["last_seen_at"].isoformat() if snapshot["last_seen_at"] else None,
                 "last_task": task_snapshot,
             },
+        }
+    )
+
+
+@app.post("/api/settings/viewing-record/run")
+async def run_viewing_record_now(request: Request) -> JSONResponse:
+    settings = current_settings(request.app, force=True)
+    if not settings.viewing_record_enabled:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "detail": "Turn Viewing Record on and save the Viewing Record settings before running it.",
+            },
+        )
+    started, message = request.app.state.background_runner.launch_viewing_record()
+    return JSONResponse(
+        {
+            "ok": True,
+            "started": started,
+            "detail": message,
+        }
+    )
+
+
+@app.get("/api/settings/viewing-record/status")
+async def viewing_record_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_viewing_record_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
         }
     )
 

@@ -578,3 +578,42 @@ class JellyfinClient(BaseAPIClient):
             "restart_required": plugin_install_requested,
             "detail": " ".join(details),
         }
+
+    async def playback_reporting_query(self, query: str) -> dict[str, Any]:
+        """Run one read-only query through the Playback Reporting plugin's admin HTTP API."""
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to query the Playback Reporting plugin.")
+        payload = await self._request(
+            "POST",
+            "/user_usage_stats/submit_custom_query",
+            json_body={"CustomQueryString": str(query), "ReplaceUserId": False},
+            timeout=30.0,
+        )
+        if not isinstance(payload, dict):
+            raise ExternalServiceError("The Playback Reporting plugin returned an unexpected response.")
+        return payload
+
+    async def get_active_sessions(self) -> list[dict[str, Any]]:
+        """Return the sessions Jellyfin reports right now (ids, user, device, NowPlayingItem)."""
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to read active sessions.")
+        payload = await self._request("GET", "/Sessions", timeout=30.0)
+        if isinstance(payload, list):
+            return [entry for entry in payload if isinstance(entry, dict)]
+        return []
+
+    async def get_items_by_ids(self, item_ids: list[str]) -> list[dict[str, Any]]:
+        """Return item details (runtime, series) for up to 50 Jellyfin item ids."""
+        settings = self._refresh_connection()
+        if not settings.jellyfin_api_key:
+            raise ClientConfigError("JELLYFIN_API_KEY is required to read item details.")
+        ids = [str(item_id).strip() for item_id in item_ids if str(item_id or "").strip()]
+        if not ids:
+            return []
+        payload = await self._request("GET", "/Items", params={"ids": ",".join(ids[:50])})
+        items = payload.get("Items") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            return []
+        return [item for item in items if isinstance(item, dict)]

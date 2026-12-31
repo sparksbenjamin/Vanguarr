@@ -86,6 +86,9 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | `REQUEST_STATUS_SYNC_CRON` | `15 * * * *` | Request-status sync schedule |
 | `STREMIO_CATALOG_CRON` | `30 5 * * *` | Rebuilds the Stremio/Gelato catalog snapshots |
 | `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
+| `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync: Playback Reporting import or active-session recording, then the retention purge |
+
+`VIEWING_RECORD_ENABLED` (default `true`) and `VIEWING_RECORD_RETENTION_DAYS` (default `730`, `0` keeps every row) are described in [Viewing Record](#viewing-record) below.
 
 ### Decision And Suggestion Tuning
 
@@ -160,6 +163,49 @@ Heart to Seer turns a profile's hearts on on-demand (streamed) titles into Seer 
 * At most one submission per profile and title. Failed submissions retry up to 3 attempts with a 15-minute backoff.
 * Every submission, skip, cancellation and failure writes a War Room row with engine `Heart to Seer` and source `heart`.
 * The request carries that person's Seer user only when the profile names one (sent as Seer's `X-Api-User` header). Vanguarr does not set Radarr or Sonarr tags.
+
+## Viewing Record
+
+The viewing record keeps a local copy of what each person watched, so the profile can use more
+than the last-history list Jellyfin returns.
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
+| `VIEWING_RECORD_ENABLED` | `true` | Enables the viewing-record sync job |
+| `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync schedule |
+| `VIEWING_RECORD_RETENTION_DAYS` | `730` | Days of raw playback rows to keep; `0` keeps every row, anything else is at least `30` |
+
+Session sources, in order:
+
+* **Playback Reporting plugin (preferred).** When the Jellyfin Playback Reporting plugin is
+  installed, Vanguarr reads its history over the plugin's admin HTTP API
+  (`POST /user_usage_stats/submit_custom_query`, a read-only `SELECT` over the plugin's
+  `PlaybackActivity` table) and keeps a row cursor so each sync only imports new sessions.
+  Jellyfin's database files are never opened. The request shape and response fields (`colums`,
+  `results`, `message`) come from the plugin source
+  (`Jellyfin.Plugin.PlaybackReporting/Api/PlaybackReportingActivityController.cs`).
+* **Jellyfin active sessions (fallback).** Without the plugin, each sync polls Jellyfin's
+  `/Sessions` feed and accumulates play position into sessions of its own (`source = vanguarr`),
+  closing a session when the device stops playing the item.
+
+Rows are cleaned on the way in: negative or zero durations are marked invalid, live TV
+(`TvChannel` and related item types) is kept as a separate `live_tv` kind, sessions under 60
+seconds are marked tiny, and an episode that starts within two minutes of the previous episode
+of the same series is marked autoplay. Timestamps from the plugin are server-local and are read
+in Vanguarr's `TIMEZONE`, then stored in UTC.
+
+Per title and person the viewing record reports first and last watched, minutes, share finished
+(runtime from Jellyfin item details), episodes per sitting (a sitting ends after a three-hour
+gap), rewatches, finished / paused / dropped status (a partial watch is paused for 30 days, then
+dropped), usual hours, weekday vs weekend use, and devices. Raw rows live in Vanguarr's own
+SQLite database (`playback_sessions`) and expire after the retention window.
+
+Suggestion and Stremio list snapshots also record what they showed (`list_impressions`): first
+and last shown, times shown, best rank, and the first play after the showing, matched by TMDb id
+or title. That feedback is recorded from the first sync because it cannot be rebuilt later.
+
+Manual control: `POST /api/settings/viewing-record/run` starts a sync and
+`GET /api/settings/viewing-record/status` returns the snapshot counts and last run.
 
 ## Runtime Data Layout
 
