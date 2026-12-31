@@ -98,10 +98,10 @@ history), the 12-play recent window, the global genre cap and the existing `form
 Named variants in `app/core/scoring.py`: `step1_genre_vocab`, `step2_history_decay`,
 `step2_halflife_30`, `step2_halflife_180`, `step3_separate_tastes`,
 `step4_distinctiveness`, `combo_1_2`, `combo_1_2_halflife_30`, `combo_1_2_halflife_180`,
-`combo_1_3`, `combo_1_2_3` and `v040_part3_candidates`. Combination variants are tested to
-contain the earlier behaviours they build on. A variant replaces baseline only where the judge
-shows a gain, behind the `scoring_version` setting added with those steps; the default stays
-`baseline` until the live baseline has been reviewed.
+`combo_1_3`, `combo_1_2_3`, `v040_part3_candidates` and `v040_part4_ranking`. Combination variants
+are tested to contain the earlier behaviours they build on. A variant replaces baseline only
+where the judge shows a gain, behind the `scoring_version` setting added with those steps; the
+default stays `baseline` until the live baseline has been reviewed.
 
 ## V-040 candidate sources (part 3)
 
@@ -122,3 +122,20 @@ household source, cutoff, optional metadata and optional similarity provider) on
 that declare `rank_with_context`. Movies and shows are z-scored separately per media type.
 The part-3 source records provenance on its copy of each candidate; no optional source data or
 household data is stored in the repository or image.
+
+## V-040 fitted ranking (part 4)
+
+`v040_part4_ranking` combines the same six source scores with a few weights per media type.
+For each media type, the user's training history is split into chronological blocks: earlier
+blocks build a pseudo-profile, the next block is a pseudo-holdout, and the weights are fitted
+there before the judge checks the later evaluation periods. The target is expected enjoyment,
+not a click: per-user `enjoyment` / `viewing_record` values (`share_watched`, `finished_share`,
+or a 0-1 score) are used when present; otherwise watched titles score 1 and unwatched candidates
+score 0 as a documented fallback. A ridge penalty shrinks weights toward equal weights (1/6),
+and negative weights are clipped before normalising. The fit is per media type so movies and
+shows get separate weights, and insufficient history falls back to equal weights.
+
+Every pick still records its raw sources, `v040_source_weights` (the fitted weights used),
+`score_breakdown` (weight x z-score per source) and `v040_fit` (`samples`, `periods`,
+`target_mode`, `ridge_strength`, `shrinkage_target`) so the ranking is explainable. Optional
+MovieLens/TMDb files and household peers are used when supplied and never bundled.

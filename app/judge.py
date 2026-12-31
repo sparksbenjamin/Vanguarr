@@ -397,6 +397,15 @@ def _evaluate_user_period(
     ]
     profile = variant.build_profile(username, holdout["training_history"], hearts)
     if variant.rank_with_context is not None:
+        user_record = next(
+            (
+                user
+                for user in (users or [])
+                if str(user.get("username") or user.get("Name") or "").casefold()
+                == username.casefold()
+            ),
+            {},
+        )
         context = {
             "username": username,
             "history": holdout["training_history"],
@@ -407,6 +416,8 @@ def _evaluate_user_period(
             "metadata": metadata or {},
             "movielens": movielens,
             "library_candidates": available_candidates,
+            "enjoyment": user_record.get("enjoyment"),
+            "viewing_record": user_record.get("viewing_record"),
         }
         scored = variant.rank_with_context(profile, eligible, context)
     else:
@@ -724,7 +735,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Comma-separated variant names. Known variants: baseline, step1_genre_vocab, "
             "step2_history_decay, step2_halflife_30, step2_halflife_180, step3_separate_tastes, "
             "step4_distinctiveness, combo_1_2, combo_1_2_halflife_30, combo_1_2_halflife_180, "
-            "combo_1_3, combo_1_2_3, v040_part3_candidates."
+            "combo_1_3, combo_1_2_3, v040_part3_candidates, v040_part4_ranking."
         ),
     )
     evaluate_parser.add_argument(

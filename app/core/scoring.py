@@ -24,7 +24,12 @@ from app.core.scoring_distinctiveness import (
 )
 from app.core.scoring_history import build_full_history_decayed_profile, DEFAULT_HALF_LIFE_DAYS
 from app.core.scoring_tastes import build_separate_tastes_profile, rank_separate_tastes_candidates
-from app.core.v040_ranking import rank_part3_candidate_sources, rank_part3_candidates
+from app.core.v040_ranking import (
+    rank_part3_candidate_sources,
+    rank_part3_candidates,
+    rank_part4_candidate_ranking,
+    rank_part4_candidates,
+)
 from app.core.services import VanguarrService
 
 
@@ -347,6 +352,17 @@ VARIANTS: dict[str, ScoringVariant] = {
         build_profile=baseline_build_profile,
         rank_candidates=rank_part3_candidates,
         rank_with_context=rank_part3_candidate_sources,
+    ),
+    "v040_part4_ranking": ScoringVariant(
+        name="v040_part4_ranking",
+        description=(
+            "V-040 part 4: source weights fitted per media type on earlier periods and checked "
+            "on later ones, shrunk toward equal weights, targeting expected enjoyment (share "
+            "watched when available, watched fallback), with explainable score breakdown."
+        ),
+        build_profile=baseline_build_profile,
+        rank_candidates=rank_part4_candidates,
+        rank_with_context=rank_part4_candidate_ranking,
     ),
 }
 
