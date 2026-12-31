@@ -262,7 +262,10 @@ class FakeJellyfin:
     ]
 
     def __init__(self) -> None:
-        self.users = [{"Id": ALICE_ID, "Name": "alice"}, {"Id": BOB_ID, "Name": "bob"}]
+        self.users = [
+            {"Id": ALICE_ID, "Name": "alice", "Policy": {}},
+            {"Id": BOB_ID, "Name": "bob", "Policy": {}},
+        ]
         self.history = {ALICE_ID: [], BOB_ID: []}
         self.user_items = {
             ALICE_ID: [MATRIX_ID, HEAT_ID, ARRIVAL_ID, SHOW_ID],
