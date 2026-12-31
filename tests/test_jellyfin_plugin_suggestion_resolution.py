@@ -41,3 +41,11 @@ def test_suggestion_resolution_keeps_existing_rejections_and_path_check() -> Non
     assert "item.IsVirtualItem" in body
     assert "!string.IsNullOrWhiteSpace(item.Path)" in body
     assert "item.PhysicalLocations.Any(path => !string.IsNullOrWhiteSpace(path))" in body
+
+
+def test_plugin_requests_and_applies_a_limit_per_suggested_view() -> None:
+    source = SUGGESTION_SERVICE.read_text(encoding="utf-8")
+
+    assert "&per_type=true" in source
+    assert "Take(Math.Max(1, config.SuggestionLimit) * 2)" in source
+    assert ".Take(Math.Max(1, config.SuggestionLimit))" in source

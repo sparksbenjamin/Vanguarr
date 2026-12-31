@@ -1328,6 +1328,7 @@ class VanguarrService:
         username: str | None = None,
         jellyfin_user_id: str | None = None,
         limit: int | None = None,
+        per_media_type: bool = False,
     ) -> list[SuggestedMedia]:
         with self.session_scope() as session:
             stmt = select(SuggestedMedia).order_by(SuggestedMedia.rank.asc(), SuggestedMedia.score.desc())
@@ -1343,9 +1344,24 @@ class VanguarrService:
                 stmt = stmt.where(SuggestedMedia.username == username)
             else:
                 return []
-            if limit is not None:
-                stmt = stmt.limit(limit)
-            return list(session.scalars(stmt))
+            if limit is None:
+                return list(session.scalars(stmt))
+            if not per_media_type:
+                return list(session.scalars(stmt.limit(limit)))
+
+            rows: list[SuggestedMedia] = []
+            for media_type in ("movie", "tv"):
+                rows.extend(
+                    session.scalars(stmt.where(SuggestedMedia.media_type == media_type).limit(limit))
+                )
+            rows.sort(
+                key=lambda item: (
+                    item.rank,
+                    -float(item.score or 0.0),
+                    str(item.title or "").lower(),
+                )
+            )
+            return rows
 
     def get_library_sync_snapshot(self) -> dict[str, Any]:
         with self.session_scope() as session:
@@ -4762,83 +4778,87 @@ class VanguarrService:
         if not annotated:
             return annotated, 0, 0
 
-        shortlist = self._select_suggestion_ai_candidates(
-            annotated,
-            threshold=self.settings.suggestion_ai_threshold,
-            limit=self.settings.suggestion_ai_candidate_limit,
-        )
-        if not shortlist:
-            for candidate in annotated:
-                self._finalize_suggestion_candidate(candidate)
-            return annotated, 0, 0
-
-        shortlist = await self._enrich_candidate_pool_with_tmdb(
-            shortlist,
-            limit=min(self.settings.tmdb_candidate_enrichment_limit, len(shortlist)),
-        )
-        shortlist = self._rank_candidate_pool(shortlist, profile_summary=profile_payload)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for candidate in annotated:
+            media_type = str(candidate.get("media_type") or "unknown")
+            grouped.setdefault(media_type, []).append(candidate)
 
         scored_by_key: dict[tuple[str, int], dict[str, Any]] = {}
         cached_votes = cached_llm_votes or {}
         ai_scored = 0
         ai_reused = 0
-        for candidate in shortlist:
-            features = candidate.setdefault("recommendation_features", {})
-            deterministic_score = float(features.get("deterministic_score") or 0.0)
-            cache_key = self._build_suggestion_ai_cache_key(
-                candidate,
-                profile_payload=profile_payload,
-                viewing_history=viewing_history,
+        for group in grouped.values():
+            shortlist = self._select_suggestion_ai_candidates(
+                group,
+                threshold=0.0,
+                limit=self.settings.suggestion_ai_candidate_limit,
             )
-            features["suggestion_ai_cache_key"] = cache_key
-            llm_vote = "UNAVAILABLE"
-            llm_confidence: float | None = None
-            llm_reasoning = ""
-            cached_vote = cached_votes.get(cache_key)
+            if not shortlist:
+                continue
 
-            if cached_vote is not None:
-                llm_vote = str(cached_vote.get("llm_vote") or "UNAVAILABLE")
-                llm_confidence = self._coerce_optional_float(cached_vote.get("llm_confidence"))
-                llm_reasoning = str(cached_vote.get("llm_reasoning") or "").strip()
-                ai_reused += 1
-            else:
-                try:
-                    llm_payload = await self.llm.generate_json(
-                        messages=build_suggestion_messages(
-                            username=username,
-                            profile_payload=profile_payload,
-                            viewing_history=viewing_history,
-                            candidate=candidate,
-                        ),
-                        temperature=0,
-                        purpose="decision",
-                    )
-                    llm_vote = str(llm_payload.get("decision", "PASS")).upper()
-                    if llm_vote not in {"RECOMMEND", "PASS"}:
-                        llm_vote = "PASS"
-                    llm_confidence = self._coerce_float(llm_payload.get("confidence"))
-                    llm_reasoning = str(llm_payload.get("reasoning", "No reasoning provided.")).strip()
-                    ai_scored += 1
-                except Exception as exc:
-                    logger.warning(
-                        "Suggested For You LLM fallback triggered user=%s title=%s reason=%s",
-                        username,
-                        candidate.get("title", "unknown"),
-                        exc,
-                    )
-
-            hybrid_score = self._blend_suggestion_confidences(
-                deterministic_score=deterministic_score,
-                llm_confidence=llm_confidence,
-                llm_vote=llm_vote,
-                llm_weight_percent=self.settings.decision_ai_weight_percent,
+            shortlist = await self._enrich_candidate_pool_with_tmdb(
+                shortlist,
+                limit=min(self.settings.tmdb_candidate_enrichment_limit, len(shortlist)),
             )
-            features["llm_vote"] = llm_vote
-            features["llm_confidence"] = llm_confidence
-            features["llm_reasoning"] = llm_reasoning
-            features["hybrid_score"] = hybrid_score
-            features["final_score"] = hybrid_score
-            scored_by_key[self._candidate_key(candidate)] = candidate
+            shortlist = self._rank_candidate_pool(shortlist, profile_summary=profile_payload)
+
+            for candidate in shortlist:
+                features = candidate.setdefault("recommendation_features", {})
+                deterministic_score = float(features.get("deterministic_score") or 0.0)
+                cache_key = self._build_suggestion_ai_cache_key(
+                    candidate,
+                    profile_payload=profile_payload,
+                    viewing_history=viewing_history,
+                )
+                features["suggestion_ai_cache_key"] = cache_key
+                llm_vote = "UNAVAILABLE"
+                llm_confidence: float | None = None
+                llm_reasoning = ""
+                cached_vote = cached_votes.get(cache_key)
+
+                if cached_vote is not None:
+                    llm_vote = str(cached_vote.get("llm_vote") or "UNAVAILABLE")
+                    llm_confidence = self._coerce_optional_float(cached_vote.get("llm_confidence"))
+                    llm_reasoning = str(cached_vote.get("llm_reasoning") or "").strip()
+                    ai_reused += 1
+                else:
+                    try:
+                        llm_payload = await self.llm.generate_json(
+                            messages=build_suggestion_messages(
+                                username=username,
+                                profile_payload=profile_payload,
+                                viewing_history=viewing_history,
+                                candidate=candidate,
+                            ),
+                            temperature=0,
+                            purpose="decision",
+                        )
+                        llm_vote = str(llm_payload.get("decision", "PASS")).upper()
+                        if llm_vote not in {"RECOMMEND", "PASS"}:
+                            llm_vote = "PASS"
+                        llm_confidence = self._coerce_float(llm_payload.get("confidence"))
+                        llm_reasoning = str(llm_payload.get("reasoning", "No reasoning provided.")).strip()
+                        ai_scored += 1
+                    except Exception as exc:
+                        logger.warning(
+                            "Suggested For You LLM fallback triggered user=%s title=%s reason=%s",
+                            username,
+                            candidate.get("title", "unknown"),
+                            exc,
+                        )
+
+                hybrid_score = self._blend_suggestion_confidences(
+                    deterministic_score=deterministic_score,
+                    llm_confidence=llm_confidence,
+                    llm_vote=llm_vote,
+                    llm_weight_percent=self.settings.decision_ai_weight_percent,
+                )
+                features["llm_vote"] = llm_vote
+                features["llm_confidence"] = llm_confidence
+                features["llm_reasoning"] = llm_reasoning
+                features["hybrid_score"] = hybrid_score
+                features["final_score"] = hybrid_score
+                scored_by_key[self._candidate_key(candidate)] = candidate
 
         merged: list[dict[str, Any]] = []
         for candidate in annotated:
@@ -6077,62 +6097,16 @@ class VanguarrService:
         *,
         limit: int,
     ) -> list[dict[str, Any]]:
-        sorted_candidates = cls._sort_suggestion_candidates(candidates)
-        selected = cls._diversify_candidates(sorted_candidates, limit=limit)
-        return cls._ensure_suggestion_media_type_mix(sorted_candidates, selected, limit=limit)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for candidate in candidates:
+            media_type = str(candidate.get("media_type") or "unknown")
+            grouped.setdefault(media_type, []).append(candidate)
 
-    @classmethod
-    def _ensure_suggestion_media_type_mix(
-        cls,
-        sorted_candidates: list[dict[str, Any]],
-        selected: list[dict[str, Any]],
-        *,
-        limit: int,
-    ) -> list[dict[str, Any]]:
-        present_types = {str(candidate.get("media_type") or "") for candidate in sorted_candidates} & {"movie", "tv"}
-        selected_types = {str(candidate.get("media_type") or "") for candidate in selected}
-        missing_types = [
-            media_type
-            for media_type in ("movie", "tv")
-            if media_type in present_types and media_type not in selected_types
-        ]
-        if not missing_types:
-            return selected
-
-        balanced = list(selected)
-        selected_keys = {cls._candidate_key(candidate) for candidate in balanced}
-        for media_type in missing_types:
-            replacement = next(
-                (
-                    candidate
-                    for candidate in sorted_candidates
-                    if str(candidate.get("media_type") or "") == media_type
-                    and cls._candidate_key(candidate) not in selected_keys
-                ),
-                None,
-            )
-            if replacement is None:
-                continue
-            if len(balanced) < limit:
-                balanced.append(replacement)
-                selected_keys.add(cls._candidate_key(replacement))
-                continue
-
-            type_counts = Counter(str(candidate.get("media_type") or "") for candidate in balanced)
-            replace_index = next(
-                (
-                    index
-                    for index in range(len(balanced) - 1, -1, -1)
-                    if type_counts[str(balanced[index].get("media_type") or "")] > 1
-                ),
-                None,
-            )
-            if replace_index is None:
-                continue
-            selected_keys.discard(cls._candidate_key(balanced[replace_index]))
-            balanced[replace_index] = replacement
-            selected_keys.add(cls._candidate_key(replacement))
-        return cls._sort_suggestion_candidates(balanced)
+        selected: list[dict[str, Any]] = []
+        for group in grouped.values():
+            sorted_group = cls._sort_suggestion_candidates(group)
+            selected.extend(cls._diversify_candidates(sorted_group, limit=limit))
+        return cls._sort_suggestion_candidates(selected)
 
     @classmethod
     def _filter_suggestion_candidates_for_display(
