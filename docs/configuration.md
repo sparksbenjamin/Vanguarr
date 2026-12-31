@@ -87,6 +87,7 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | `STREMIO_CATALOG_CRON` | `30 5 * * *` | Rebuilds the Stremio/Gelato catalog snapshots |
 | `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
 | `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync: Playback Reporting import or active-session recording, then the retention purge |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Background TMDb library-facts refresh (bounded number of due titles per run) |
 
 `VIEWING_RECORD_ENABLED` (default `true`) and `VIEWING_RECORD_RETENTION_DAYS` (default `730`, `0` keeps every row) are described in [Viewing Record](#viewing-record) below.
 
@@ -204,6 +205,35 @@ or title. That feedback is recorded from the first sync because it cannot be reb
 
 Manual control: `POST /api/settings/viewing-record/run` starts a sync and
 `GET /api/settings/viewing-record/status` returns the snapshot counts and last run.
+
+## Library Facts
+
+V-041 scoring needs per-title TMDb facts for the whole library. A background job fetches and
+caches them in Vanguarr's local SQLite database (`library_facts`), in the consumed-data contract
+shape (`.fleet/briefs/V-041-interface.md` section 4): keywords (up to 12), genres, top 8 cast,
+directors, writers, creators, collection/franchise, TMDb recommendation lists (ordered same-type
+TMDb ids, first page, up to 20), vote count, vote average and overview.
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
+| `LIBRARY_FACTS_ENABLED` | `true` | Enables the background library-facts job |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Library-facts refresh schedule |
+
+* Only due titles are fetched: titles with no facts, facts older than 180 days (TMDb's caching
+  limit), and failed titles while attempts remain. Each run attempts a bounded number of titles
+  (300) and saves after every title, so a long first fill is resumable; three consecutive TMDb
+  transport failures pause the run instead of hammering TMDb.
+* Titles with only an IMDb id are resolved through TMDb `/find/{imdb_id}?external_source=imdb_id`
+  (first same-type result); the resolved TMDb id is written back to the library row so the title
+  key becomes `{media_type}:{tmdb_id}` everywhere. Unresolved titles are recorded as missing and
+  retried after 30 days.
+* Facts are cached locally only, never committed to the repository or bundled in the image, and
+  TMDb attribution applies (`This product uses the TMDb API but is not endorsed or certified by
+  TMDb.`). Without TMDb credentials nothing is fetched and scoring falls back to library genres
+  and overviews.
+* Manual control: `POST /api/settings/library-facts/run` starts a pass and
+  `GET /api/settings/library-facts/status` returns the counts (library titles, with facts,
+  missing, failed, due, without ids) and the last run.
 
 ## Runtime Data Layout
 

@@ -23,7 +23,7 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
-from app.core import heart_requests, viewing_record
+from app.core import heart_requests, library_facts, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
@@ -225,6 +225,34 @@ class VanguarrService:
         """Per-title and per-person viewing stats from the locally kept sessions."""
 
         return viewing_record.build_viewing_record(self, username)
+
+    async def run_library_facts(
+        self,
+        *,
+        trigger_source: str = "manual",
+        now: datetime | None = None,
+        limit: int | None = None,
+        sleep: Any = None,
+    ) -> dict[str, Any]:
+        """Run one background TMDb library-facts pass (fetch/refresh due titles)."""
+
+        return await library_facts.run_library_facts(
+            self,
+            trigger_source=trigger_source,
+            now=now,
+            limit=limit,
+            sleep=sleep,
+        )
+
+    def get_library_facts_snapshot(self) -> dict[str, Any]:
+        """Snapshot of the library-facts cache for the settings page and API."""
+
+        return library_facts.build_snapshot(self)
+
+    def get_tmdb_facts(self, title_keys: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        """Cached TMDb facts (contract section 4) for scoring/judge/export."""
+
+        return library_facts.load_tmdb_facts(self, title_keys)
 
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()
@@ -431,6 +459,7 @@ class VanguarrService:
             "backtesting": "Backtesting",
             "heart_requests": "Heart to Seer",
             "viewing_record": "Viewing Record",
+            "library_facts": "Library Facts",
         }
         normalized = str(engine or "").strip()
         return labels.get(normalized, normalized.replace("_", " ").title() or "System")

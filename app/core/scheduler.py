@@ -104,6 +104,16 @@ class EngineScheduler:
                 coalesce=True,
                 max_instances=1,
             )
+        if settings.library_facts_enabled:
+            scheduler.add_job(
+                self.runner.launch_library_facts_async,
+                trigger=CronTrigger.from_crontab(settings.library_facts_cron, timezone=timezone),
+                id="library_facts",
+                name="Library Facts",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
         scheduler.start()
         self._scheduler = scheduler
 

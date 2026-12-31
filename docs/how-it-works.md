@@ -142,6 +142,16 @@ snapshot and every Stremio catalog snapshot writes down which titles it showed t
 play is linked back to the showing. Recording this early matters because a list that was shown
 before recording started can never be reconstructed.
 
+## Library Facts
+
+Scoring compares titles by what they are made of, not just their genres: keywords, cast,
+directors, writers, creators, franchise and TMDb's own recommendation lists. Vanguarr fetches
+those TMDb facts for every library title in the background and keeps them in its local database,
+refreshed slowly (180 days, TMDb's caching limit) and paced so TMDb is not hammered. Titles that
+only carry an IMDb id are resolved to a TMDb id through TMDb's `/find` endpoint so every row
+shares the same title key. The cache is local only: nothing is committed or bundled, and when
+TMDb is not configured scoring falls back to the library's own genres and overviews.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

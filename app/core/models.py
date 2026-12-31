@@ -356,3 +356,31 @@ class ListImpression(Base):
     best_rank: Mapped[int] = mapped_column(Integer, default=0)
     played_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     played_session_pk: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class LibraryFact(Base):
+    """V-041 cached TMDb facts for one library title (local only; never bundled or committed)."""
+
+    __tablename__ = "library_facts"
+    __table_args__ = (
+        UniqueConstraint("title_key", name="uq_library_fact_title_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        index=True,
+    )
+    title_key: Mapped[str] = mapped_column(String(160), index=True)
+    media_type: Mapped[str] = mapped_column(String(16), default="", index=True)
+    tmdb_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    imdb_id: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="ok", index=True)
+    facts_json: Mapped[str] = mapped_column(Text, default="{}")
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    refresh_after: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
