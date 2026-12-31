@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import asyncio
 from typing import Any
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from app.api.seer import SeerRequestResult
@@ -1787,6 +1787,140 @@ def test_library_sync_skips_suggestion_refresh_when_library_is_unchanged(tmp_pat
     assert len(sync_logs) == 1
     assert sync_logs[0].username == "system"
     assert sync_logs[0].decision == "SYNC"
+
+
+def test_library_sync_no_change_run_writes_no_per_row_updates(tmp_path) -> None:
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def library_item(item_id: str, title: str, overview: str) -> dict[str, Any]:
+        return {
+            "Id": item_id,
+            "Name": title,
+            "SortName": title,
+            "Type": "Movie",
+            "Overview": overview,
+            "Genres": ["Sci-Fi", "Drama"],
+            "CommunityRating": 8.1,
+            "ProviderIds": {"Tmdb": f"3298{item_id[-2:]}"},
+            "PremiereDate": "2016-11-11T00:00:00.0000000Z",
+            "ProductionYear": 2016,
+        }
+
+    class FakeMediaServer:
+        async def list_users(self) -> list[dict[str, str]]:
+            return []
+
+    class FakeJellyfinClient:
+        def __init__(self) -> None:
+            self.items = [
+                library_item("item-01", "Arrival", "First contact drama."),
+                library_item("item-02", "Contact", "Signal from space."),
+                library_item("item-03", "Moon", "Lunar mining story."),
+            ]
+
+        async def get_library_folders(self):
+            return []
+
+        async def get_library_items(self, parent_id=None):
+            return [dict(item) for item in self.items]
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        suggestions_enabled=False,
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=FakeMediaServer(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+    fake_client = FakeJellyfinClient()
+    service._jellyfin_client = lambda: fake_client  # type: ignore[method-assign]
+
+    first = asyncio.run(service.run_library_sync())
+    assert first["status"] == "success"
+    assert first["added"] == 3
+    assert first["unchanged"] == 0
+    assert first["material_changes"] == 3
+
+    old_seen = datetime(2020, 1, 1, 0, 0, 0)
+    with session_factory() as session:
+        for row in session.scalars(select(LibraryMedia)):
+            row.last_seen_at = old_seen
+        session.commit()
+
+    library_updates: list[tuple[str, Any, bool]] = []
+
+    def capture_statement(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().lower().startswith("update library_media"):
+            library_updates.append((statement, parameters, executemany))
+
+    event.listen(engine, "before_cursor_execute", capture_statement)
+    try:
+        second = asyncio.run(service.run_library_sync())
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_statement)
+
+    assert second["status"] == "success"
+    assert second["indexed"] == 3
+    assert second["added"] == 0
+    assert second["updated"] == 0
+    assert second["unchanged"] == 3
+    assert second["removed"] == 0
+    assert second["material_changes"] == 0
+
+    # The unchanged path must not emit per-row ORM updates; at most one set-based
+    # UPDATE for the last_seen_at refresh is allowed.
+    row_write_operations = sum(len(params) if many else 1 for statement, params, many in library_updates)
+    assert all(not many for _statement, _params, many in library_updates)
+    assert row_write_operations == 1
+
+    with session_factory() as session:
+        rows = {row.media_server_id: row for row in session.scalars(select(LibraryMedia))}
+    assert set(rows) == {"item-01", "item-02", "item-03"}
+    assert all(row.state == "available" for row in rows.values())
+    refreshed_at = {row.last_seen_at for row in rows.values()}
+    assert len(refreshed_at) == 1
+    assert next(iter(refreshed_at)) > old_seen
+
+    # A third run with one changed, one unchanged and one missing item keeps the
+    # existing change counts and state transitions.
+    missing_seen = datetime(2021, 1, 1, 0, 0, 0)
+    with session_factory() as session:
+        missing_row = session.scalar(select(LibraryMedia).where(LibraryMedia.media_server_id == "item-03"))
+        missing_row.last_seen_at = missing_seen
+        session.commit()
+
+    fake_client.items = [
+        library_item("item-01", "Arrival", "First contact drama, updated overview."),
+        library_item("item-02", "Contact", "Signal from space."),
+    ]
+    third = asyncio.run(service.run_library_sync())
+
+    assert third["status"] == "success"
+    assert third["indexed"] == 2
+    assert third["added"] == 0
+    assert third["updated"] == 1
+    assert third["unchanged"] == 1
+    assert third["removed"] == 1
+    assert third["material_changes"] == 2
+
+    with session_factory() as session:
+        rows = {row.media_server_id: row for row in session.scalars(select(LibraryMedia))}
+    assert rows["item-01"].state == "available"
+    assert rows["item-01"].overview == "First contact drama, updated overview."
+    assert rows["item-01"].last_seen_at > old_seen
+    assert rows["item-02"].state == "available"
+    assert rows["item-02"].last_seen_at > old_seen
+    assert rows["item-03"].state == "removed"
+    assert rows["item-03"].last_seen_at == missing_seen
 
 
 def test_suggestion_ai_cache_reuses_existing_llm_vote(tmp_path) -> None:
