@@ -94,6 +94,16 @@ class EngineScheduler:
             coalesce=True,
             max_instances=1,
         )
+        if settings.viewing_record_enabled:
+            scheduler.add_job(
+                self.runner.launch_viewing_record_async,
+                trigger=CronTrigger.from_crontab(settings.viewing_record_cron, timezone=timezone),
+                id="viewing_record",
+                name="Viewing Record",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
         scheduler.start()
         self._scheduler = scheduler
 

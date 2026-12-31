@@ -141,6 +141,9 @@ class Settings(BaseSettings):
     stremio_catalog_limit: int = 40
     stremio_catalog_min_score: float = 0.0
     stremio_catalog_cron: str = "30 5 * * *"
+    viewing_record_enabled: bool = True
+    viewing_record_cron: str = "*/5 * * * *"
+    viewing_record_retention_days: int = 730
 
     media_server_provider: str = "jellyfin"
     on_demand_libraries: str = ""
@@ -278,11 +281,22 @@ class Settings(BaseSettings):
             raise ValueError(f"Media server provider must be one of: {', '.join(sorted(valid))}.")
         return provider
 
-    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron")
+    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron", "viewing_record_cron")
     @classmethod
     def validate_cron_expression(cls, value: str) -> str:
         CronTrigger.from_crontab(value)
         return value
+
+    @field_validator("viewing_record_retention_days")
+    @classmethod
+    def validate_viewing_record_retention_days(cls, value: object) -> int:
+        try:
+            days = int(value)
+        except (TypeError, ValueError):
+            return 730
+        if days <= 0:
+            return 0
+        return max(30, days)
 
     @field_validator(
         "jellyfin_base_url",
@@ -913,6 +927,42 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         label="Stremio Catalog Refresh Schedule",
         group="Scheduling",
         description="Cron expression for rebuilding the Stremio/Gelato catalog snapshots.",
+    ),
+    SettingFieldDefinition(
+        key="viewing_record_enabled",
+        label="Viewing Record Enabled",
+        group="Viewing Record",
+        description=(
+            "Keep a local viewing record: playback sessions per person and title with minutes, "
+            "finished share, episodes per sitting, rewatches, dropped or paused titles, usual hours, "
+            "weekday and weekend use, and devices. Imports the Playback Reporting plugin history when "
+            "that plugin is installed (read over its HTTP API, never from Jellyfin's database files) "
+            "and otherwise records sessions from Jellyfin's active sessions itself. Raw rows stay in "
+            "Vanguarr's own database."
+        ),
+        input_type="checkbox",
+    ),
+    SettingFieldDefinition(
+        key="viewing_record_retention_days",
+        label="Viewing Record Retention Days",
+        group="Viewing Record",
+        description=(
+            "How many days of raw playback rows to keep locally. 0 keeps every row forever; "
+            "anything else is at least 30 days. Stats only cover the rows still kept."
+        ),
+        input_type="number",
+        min_value="0",
+        step="30",
+    ),
+    SettingFieldDefinition(
+        key="viewing_record_cron",
+        label="Viewing Record Schedule",
+        group="Scheduling",
+        description=(
+            "Cron expression for the viewing-record sync: plugin history import when the Playback "
+            "Reporting plugin is installed, active-session recording otherwise, and the retention purge."
+        ),
+        placeholder="*/5 * * * *",
     ),
     SettingFieldDefinition(
         key="llm_temperature",
