@@ -24,6 +24,12 @@ from app.core.v041_scoring import (
 REPLAY_SCHEMA = "vanguarr.v041.replay.v1"
 REPLAY_TARGET_OFFSET_SECONDS = 12 * 3600
 TARGET_TOP_RANKS = (10, 20, 50)
+REPLAY_MIN_MEDIAN_CANDIDATES = 50
+REPLAY_MAX_MISSING_ADDED_SHARE = 0.5
+
+
+class V041ReplayRefused(ValueError):
+    """The replay run is degenerate; no report may be produced from it."""
 
 
 def _median(values: list[float]) -> float | None:
@@ -549,6 +555,45 @@ def evaluate_v041_replay(
     movie_rows = [row for row in evaluation_rows if row["media_type"] == "movie"]
     tv_rows = [row for row in evaluation_rows if row["media_type"] == "tv"]
 
+    # A perfect score for chance, a tiny candidate pool or a library with mostly missing
+    # added dates is a broken run, not a result. Refuse before building or returning a report.
+    median_candidates = _median(
+        [float(row["candidate_count"]) for row in evaluation_rows]
+    )
+    chance_top20 = _chance_summary(evaluation_rows)["top20"]
+    refusal_issues: list[str] = []
+    if index.n > 0 and missing_added_titles / index.n > REPLAY_MAX_MISSING_ADDED_SHARE:
+        refusal_issues.append(
+            "most library added dates are missing "
+            f"({missing_added_titles} of {index.n} library titles lack library_added_at; "
+            f"more than {REPLAY_MAX_MISSING_ADDED_SHARE:.0%} missing)"
+        )
+    if not evaluation_rows:
+        refusal_issues.append(
+            "no replay targets were scored (0 targets after thin-profile/access/library skips)"
+        )
+    elif median_candidates is not None and median_candidates < REPLAY_MIN_MEDIAN_CANDIDATES:
+        refusal_issues.append(
+            "median candidate count is tiny "
+            f"({median_candidates:.1f} candidates per target across {len(evaluation_rows)} targets; "
+            f"minimum {REPLAY_MIN_MEDIAN_CANDIDATES})"
+        )
+    if evaluation_rows and chance_top20 >= len(evaluation_rows) - 1e-9:
+        refusal_issues.append(
+            "chance top20 is perfect "
+            f"({chance_top20} of {len(evaluation_rows)} targets; a perfect score for chance is not a result)"
+        )
+    if refusal_issues:
+        raise V041ReplayRefused(
+            "V-041 replay refused (meaningless run): "
+            + "; ".join(refusal_issues)
+            + ". Counts: "
+            + f"library_titles={index.n}, targets={len(evaluation_rows)}, "
+            + f"median_candidates={median_candidates if median_candidates is not None else 'none'}, "
+            + f"missing_added_dates={missing_added_titles}/{index.n}, "
+            + f"chance_top20={chance_top20}/{len(evaluation_rows)}."
+        )
+
     def summary_for(rows: list[dict[str, Any]], kind: str) -> dict[str, Any]:
         skipped_values = per_kind_skipped[kind]
         return {
@@ -638,7 +683,10 @@ def evaluate_v041_replay_file(
 
 
 __all__ = [
+    "REPLAY_MAX_MISSING_ADDED_SHARE",
+    "REPLAY_MIN_MEDIAN_CANDIDATES",
     "REPLAY_SCHEMA",
+    "V041ReplayRefused",
     "evaluate_v041_replay",
     "evaluate_v041_replay_file",
 ]

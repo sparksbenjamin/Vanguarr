@@ -158,6 +158,10 @@ calls). It mirrors the V-041 prototype semantics:
   forced into its candidate list (counted in `re_added_later` when its added date is after
   cutoff). Titles without `library_added_at` are excluded and reported in
   `library_missing_added_date` / warnings.
+* The replay refuses to emit a report when the run is meaningless: a median candidate count
+  below 50 per target, more than half the library titles missing `library_added_at`, no
+  scored targets, or a perfect `chance` top20 score (chance top20 equals all targets). It
+  exits non-zero with an error naming each condition and its counts, and writes no report.
 * Movies and shows are ranked apart; `top20` is per kind and `together.top20` is the sum of
   movie and show hits (the 45-of-200 headline). The report includes `chance`, `today` (the
   frozen baseline rebuilt from pre-cutoff events) and `RECIPE` rows, top10/top20/top50,
