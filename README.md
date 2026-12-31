@@ -185,7 +185,7 @@ Use this page for the pitch. The technical detail lives in the docs:
 * [Jellyfin Plugin Overview](jellyfin-plugin/README.md)
 * [Configuration Reference](docs/configuration.md) — every runtime setting, schedules, deployment notes
 * [How Vanguarr Works](docs/how-it-works.md) — architecture, data flow and the profile model
-* [Release Notes](CHANGELOG.md) — or browse [releases](https://github.com/sparksbenjamin/Vanguarr/releases/latest)
+* [Release Notes](CHANGELOG.md) — [what is new in 1.0.0](docs/release-notes-1.0.0.md), or browse [releases](https://github.com/sparksbenjamin/Vanguarr/releases/latest)
 
 <details>
 <summary><strong>Where did all the settings go?</strong></summary>
