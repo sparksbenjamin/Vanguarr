@@ -151,6 +151,20 @@ class LibraryMedia(Base):
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
+class V041State(Base):
+    """Small persistent state for V-041 milestones (for example the first fill date)."""
+
+    __tablename__ = "v041_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+    )
+
+
 class HeartRequest(Base):
     """One heart-to-Seer submission candidate, keyed once per profile and title."""
 

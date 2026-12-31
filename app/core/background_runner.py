@@ -311,3 +311,24 @@ class BackgroundEngineRunner:
 
         if engine_name == "viewing_record":
             self._continue_viewing_record_import(result)
+        if engine_name == "library_sync":
+            self._kick_library_facts_after_sync(result)
+
+    def _kick_library_facts_after_sync(self, result: Any) -> None:
+        """New titles added by a library sync get their TMDb facts right away."""
+        if not isinstance(result, dict):
+            return
+        try:
+            added = int(result.get("added") or 0)
+        except (TypeError, ValueError):
+            added = 0
+        if added <= 0:
+            return
+        try:
+            if not bool(getattr(getattr(self.service, "tmdb", None), "enabled", False)):
+                return
+        except Exception:  # noqa: BLE001 - a broken TMDb settings object must not break the runner
+            return
+        started, _message = self.launch_library_facts(source="library_sync")
+        if started:
+            logger.info("Library Sync added %d title(s); a TMDb facts pass is queued.", added)

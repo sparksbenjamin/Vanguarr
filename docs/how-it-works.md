@@ -212,8 +212,12 @@ read again.
 After an upgrade the first fill runs to completion in one paced background pass (TMDb facts for
 every library title, Jellyfin item details for every session) instead of dripping out over days,
 and the lists are held on today's scoring until it is complete - the settings page shows the
-remaining counts. Until item details arrive an episode cannot be tied to its show, so it is
-skipped rather than counted as a title of its own.
+remaining counts. Completion is a one-time milestone stored with its date and never falls back:
+a new title, a stale fact or a new play without details later only means those few titles score
+with what is known (new titles get a facts pass after the sync that added them, limited accounts
+still fail closed on unknown ratings), and the status page shows "first fill done on <date>, N
+titles waiting for facts". Until item details arrive an episode cannot be tied to its show, so
+it is skipped rather than counted as a title of its own.
 
 ## Why The Profiles Matter
 

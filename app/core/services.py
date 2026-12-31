@@ -3980,7 +3980,20 @@ class VanguarrService:
                         row.release_date = payload["release_date"]
                         row.community_rating = payload["community_rating"]
                         row.genres_json = json.dumps(payload["genres"], ensure_ascii=True)
-                        row.tmdb_id = payload["tmdb_id"]
+                        previous_imdb = str(row.imdb_id or "").strip()
+                        new_tmdb = payload["tmdb_id"]
+                        new_imdb = payload["imdb_id"]
+                        if (
+                            new_tmdb is None
+                            and row.tmdb_id is not None
+                            and previous_imdb == str(new_imdb or "").strip()
+                        ):
+                            # The Jellyfin payload carries no TMDb id (IMDb-only title) and the
+                            # IMDb id is unchanged: keep the TMDb id library_facts resolved from
+                            # that IMDb id instead of wiping it on every sync. A changed or
+                            # removed IMDb id drops the resolved id so it is resolved again.
+                            new_tmdb = row.tmdb_id
+                        row.tmdb_id = new_tmdb
                         row.tvdb_id = payload["tvdb_id"]
                         row.imdb_id = payload["imdb_id"]
                         row.content_fingerprint = str(payload["content_fingerprint"])
@@ -4028,7 +4041,18 @@ class VanguarrService:
                             "suggestion_refresh": suggestion_refresh,
                         },
                     )
-                    for user in users:
+                    recipe_refreshed = False
+                    if v041_lists.recipe_owns_lists(self):
+                        # The V-041 recipe owns the list tables while it is active: one recipe
+                        # refresh for everyone, no model calls, and the older writer stays out.
+                        recipe_refresh = await v041_lists.refresh_lists_for(
+                            self, trigger="library_sync"
+                        )
+                        recipe_status = str(recipe_refresh.get("status") or "")
+                        suggestion_refresh["recipe_status"] = recipe_status
+                        refreshed_users = list(suggestion_usernames)
+                        recipe_refreshed = True
+                    for user in ([] if recipe_refreshed else users):
                         current_username = str(user.get("Name") or "unknown")
                         try:
                             await self._refresh_user_suggestions(user)
@@ -4058,7 +4082,10 @@ class VanguarrService:
                                     "suggestion_refresh": suggestion_refresh,
                                 },
                             )
-                    suggestion_refresh["state"] = "success" if len(refreshed_users) == len(users) else "partial"
+                    if recipe_refreshed:
+                        suggestion_refresh["state"] = "success" if recipe_status in {"success", "coalesced"} else "partial"
+                    else:
+                        suggestion_refresh["state"] = "success" if len(refreshed_users) == len(users) else "partial"
                 else:
                     suggestion_refresh["state"] = "skipped"
                     suggestion_refresh["reason"] = "library_unchanged"
@@ -4783,6 +4810,15 @@ class VanguarrService:
         user: dict[str, Any],
         progress_callback: Callable[[str, int, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
+        if v041_lists.recipe_owns_lists(self):
+            # One owner of suggested_media: while the V-041 recipe is active (recipe version
+            # and first fill reached) direct callers such as Profile Architect, Library Sync
+            # and the Seer webhook must not rewrite the recipe's rows with the older path.
+            return await v041_lists.refresh_lists_for(
+                self,
+                username=str(user.get("Name") or "") or None,
+                trigger="suggested_for_you",
+            )
         current_username = str(user.get("Name") or "unknown")
         jellyfin_user_id = normalize_jellyfin_user_id(str(user.get("Id") or ""))
         if not jellyfin_user_id:

@@ -27,6 +27,14 @@
       Lists stay on today's scoring until the first fill is complete; the reference lists will not switch to the V-041 recipe before then.
     </p>
   </section>
+  {% elif v041_fill and v041_fill.complete %}
+  <section class="surface rounded-[1.45rem] px-5 py-4" data-v041-fill-done>
+    <p class="panel-kicker">V-041 First Fill Done</p>
+    <p class="mt-2 text-sm leading-6 text-[var(--text-soft)]">
+      V-041 first fill done on {{ (v041_fill.completed_at or "")[:10] }}; {{ v041_fill.facts_pending }} title(s) waiting for facts.
+      The recipe stays active; titles still waiting score with what is known, and limited accounts never get unrated titles.
+    </p>
+  </section>
   {% endif %}
 
   {% if settings_page.kind == "fields" %}
