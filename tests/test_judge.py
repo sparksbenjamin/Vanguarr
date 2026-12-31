@@ -17,6 +17,7 @@ def _library_item(
     *,
     year: int = 2020,
     rating: float = 7.8,
+    added_at: str = "2020-01-01T00:00:00Z",
 ) -> dict:
     return {
         "Id": f"item-{media_type}-{tmdb_id}",
@@ -27,6 +28,7 @@ def _library_item(
         "CommunityRating": rating,
         "ProductionYear": year,
         "PremiereDate": f"{year}-05-01T00:00:00.0000000Z",
+        "DateCreated": added_at,
         "Overview": f"{title} overview.",
     }
 
@@ -140,39 +142,56 @@ def test_evaluate_export_reports_per_user_metrics_movies_and_shows_apart() -> No
     assert list(users) == ["alex", "sam"]
 
     alex = users["alex"]
-    assert alex["14d"]["hidden_total"] == 2
-    assert alex["14d"]["hidden_movie"] == 1
-    assert alex["14d"]["hidden_tv"] == 1
-    assert alex["30d"]["hidden_total"] == 3
-    assert alex["90d"]["hidden_total"] == 4
+    assert list(alex) == ["0-14d", "14-30d", "30-90d"]
+    assert alex["0-14d"]["hidden_total"] == 2
+    assert alex["0-14d"]["hidden_movie"] == 1
+    assert alex["0-14d"]["hidden_tv"] == 1
+    assert alex["14-30d"]["hidden_total"] == 1
+    assert alex["14-30d"]["hidden_movie"] == 1
+    assert alex["30-90d"]["hidden_total"] == 1
+    assert alex["30-90d"]["hidden_movie"] == 1
     sam = users["sam"]
-    assert sam["14d"]["hidden_total"] == 1
-    assert sam["14d"]["hidden_tv"] == 1
-    assert sam["14d"]["hidden_movie"] == 0
+    assert sam["0-14d"]["hidden_total"] == 1
+    assert sam["0-14d"]["hidden_tv"] == 1
+    assert sam["0-14d"]["hidden_movie"] == 0
+    assert sam["14-30d"]["hidden_total"] == 0
+    assert sam["30-90d"]["hidden_total"] == 0
 
     for user in users.values():
-        for cutoff_result in user.values():
+        for period_result in user.values():
             for group in ("overall", "movie", "tv"):
-                metrics = cutoff_result[group]
+                metrics = period_result[group]
                 assert {
                     "hidden_count",
                     "top_count",
                     "hits_at_20",
                     "recall@20",
+                    "recall@50",
+                    "recall@100",
                     "ndcg@20",
                     "mrr",
                     "first_hit_rank",
+                    "median_rank_percentile",
                     "distinct_genres",
                     "top_genre_share",
                     "score_spread",
                 } <= set(metrics)
                 assert metrics["top_count"] <= 20
                 assert metrics["score_spread"] >= 0.0
+                assert "chance" in period_result
+                assert "popularity_quality_only" in period_result
+                assert "recall@50" in period_result["chance"][group]
+                assert "median_rank_percentile" in period_result["chance"][group]
+                assert "recall@100" in period_result["popularity_quality_only"][group]
     summary = report["variants"]["baseline"]["summary"]
-    assert summary["hidden_total"] == 12
-    assert summary["hidden_movie"] > 0
-    assert summary["hidden_tv"] > 0
+    assert summary["hidden_total"] == 5
+    assert summary["hidden_movie"] == 3
+    assert summary["hidden_tv"] == 2
     assert report["sample_sizes"]["hidden_total"] == summary["hidden_total"]
+    assert summary["by_period"]["0-14d"]["hidden_total"] == 3
+    assert summary["by_period"]["14-30d"]["hidden_total"] == 1
+    assert summary["by_period"]["30-90d"]["hidden_total"] == 1
+    assert "chance" in summary and "popularity_quality_only" in summary
     assert any("hidden" in warning for warning in report["warnings"])
 
 
@@ -231,9 +250,76 @@ def test_evaluate_export_compares_named_step_variant_with_baseline() -> None:
     assert report["variants"]["step4_distinctiveness"]["summary"]["hidden_total"] == report[
         "variants"
     ]["baseline"]["summary"]["hidden_total"]
-    assert report["variants"]["step1_genre_vocab"]["users"]["alex"]["14d"]["overall"][
+    assert report["variants"]["step1_genre_vocab"]["users"]["alex"]["0-14d"]["overall"][
         "recall@20"
     ] is not None
+
+
+def test_evaluate_export_runs_combinations_and_other_half_lives() -> None:
+    report = evaluate_export(
+        _synthetic_household(),
+        variant_names=[
+            "baseline",
+            "step2_halflife_30",
+            "step2_halflife_180",
+            "combo_1_2",
+            "combo_1_2_halflife_30",
+            "combo_1_2_halflife_180",
+            "combo_1_3",
+            "combo_1_2_3",
+        ],
+    )
+
+    assert list(report["variants"]) == [
+        "baseline",
+        "step2_halflife_30",
+        "step2_halflife_180",
+        "combo_1_2",
+        "combo_1_2_halflife_30",
+        "combo_1_2_halflife_180",
+        "combo_1_3",
+        "combo_1_2_3",
+    ]
+    for name, variant in report["variants"].items():
+        assert variant["summary"]["hidden_total"] == 5, name
+        assert variant["summary"]["evaluations_with_hidden"] > 0, name
+        assert "chance" in variant["summary"], name
+        assert "popularity_quality_only" in variant["summary"], name
+    baseline_summary = report["variants"]["baseline"]["summary"]
+    combo_summary = report["variants"]["combo_1_2_3"]["summary"]
+    assert combo_summary["chance"] == baseline_summary["chance"]
+    assert combo_summary["popularity_quality_only"] == baseline_summary["popularity_quality_only"]
+
+
+def test_chance_metrics_report_expected_random_rank_values() -> None:
+    chance = judge_module._chance_metrics(eligible_count=100, hidden_count=10)
+
+    assert chance["recall@20"] == 0.2
+    assert chance["recall@50"] == 0.5
+    assert chance["recall@100"] == 1.0
+    assert chance["median_rank_percentile"] == 0.5
+    assert 0.0 < chance["mrr"] < 1.0
+    assert 0.0 < chance["ndcg@20"] < 1.0
+
+
+def test_hidden_titles_and_candidates_must_be_added_to_library_before_cutoff() -> None:
+    export = _synthetic_household()
+    for item in export["library"]:
+        if item["Name"] == "New Drama":
+            item["DateCreated"] = "2025-12-30T00:00:00Z"  # after the 0-14d cutoff of 2025-12-25
+        if item["Name"] == "Unseen Movie B":
+            del item["DateCreated"]
+
+    report = evaluate_export(export, variant_names=["baseline"])
+    alex = report["variants"]["baseline"]["users"]["alex"]["0-14d"]
+
+    assert alex["hidden_total"] == 2
+    assert alex["hidden_in_library"] == 1
+    assert alex["hidden_movie"] == 0
+    assert alex["hidden_tv"] == 1
+    assert alex["hidden_not_in_library"] == 1
+    assert report["library_missing_added_date"] == 1
+    assert any("DateCreated" in warning for warning in report["warnings"])
 
 
 def test_list_metrics_recall_ndcg_mrr_variety_and_score_spread() -> None:
@@ -249,6 +335,9 @@ def test_list_metrics_recall_ndcg_mrr_variety_and_score_spread() -> None:
     assert metrics["hidden_count"] == 2
     assert metrics["hits_at_20"] == 2
     assert metrics["recall@20"] == 1.0
+    assert metrics["recall@50"] == 1.0
+    assert metrics["recall@100"] == 1.0
+    assert metrics["median_rank_percentile"] == 0.5
     expected_ndcg = (1.0 + 0.5) / (1.0 + (1.0 / math.log2(3)))
     assert metrics["ndcg@20"] == round(expected_ndcg, 6)
     assert metrics["mrr"] == 1.0

@@ -5,6 +5,7 @@ import asyncio
 import json
 import math
 import os
+import statistics
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -40,9 +41,10 @@ def _event_last_played(item: dict[str, Any]) -> float:
     return parse_timestamp(user_data.get("LastPlayedDate") or item.get("LastPlayedDate"))
 
 
-def _library_candidates(library: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _library_candidates(library: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     candidates: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    missing_added_date = 0
     for item in library:
         candidate = VanguarrService._library_item_to_candidate(item)
         if candidate is None:
@@ -55,6 +57,10 @@ def _library_candidates(library: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
+        added_at = parse_timestamp(item.get("DateCreated") or item.get("DateAdded"))
+        if added_at <= 0:
+            missing_added_date += 1
+        candidate["_library_added_at"] = added_at
         candidates.append(candidate)
     candidates.sort(
         key=lambda candidate: (
@@ -63,7 +69,7 @@ def _library_candidates(library: list[dict[str, Any]]) -> list[dict[str, Any]]:
             int(candidate.get("media_id") or 0),
         )
     )
-    return candidates
+    return candidates, missing_added_date
 
 
 def _candidate_identity(candidate: dict[str, Any]) -> tuple[str, str]:
@@ -73,9 +79,26 @@ def _candidate_identity(candidate: dict[str, Any]) -> tuple[str, str]:
     )
 
 
+def _periods_from_cutoffs(cutoff_days: tuple[int, ...]) -> list[dict[str, Any]]:
+    boundaries = sorted({max(1, int(days)) for days in cutoff_days})
+    periods: list[dict[str, Any]] = []
+    previous = 0
+    for days in boundaries:
+        periods.append(
+            {
+                "label": f"{previous}-{days}d",
+                "cutoff_days": days,
+                "previous_days": previous,
+            }
+        )
+        previous = days
+    return periods
+
+
 def _user_holdout(
     history: list[dict[str, Any]],
     cutoff_days: int,
+    previous_days: int,
 ) -> dict[str, Any]:
     dated_events: list[tuple[float, dict[str, Any], tuple[str, str] | None]] = []
     for item in history:
@@ -97,6 +120,7 @@ def _user_holdout(
 
     newest = max(timestamps)
     cutoff = newest - (max(1, int(cutoff_days)) * 86400)
+    upper = newest if previous_days <= 0 else newest - (max(0, int(previous_days)) * 86400)
     first_seen: dict[tuple[str, str], float] = {}
     watched_before: set[tuple[str, str]] = set()
     training_history: list[dict[str, Any]] = []
@@ -113,12 +137,18 @@ def _user_holdout(
     hidden_keys = {
         key
         for key, first in first_seen.items()
-        if first > cutoff
+        if first > cutoff and first <= upper
     }
     training_history.sort(
         key=lambda item: (
             -_event_last_played(item),
-            str(VanguarrService._seed_title(item, VanguarrService._map_history_media_type(item.get("Type")) or "movie") or "").casefold(),
+            str(
+                VanguarrService._seed_title(
+                    item,
+                    VanguarrService._map_history_media_type(item.get("Type")) or "movie",
+                )
+                or ""
+            ).casefold(),
             str(item.get("Type") or ""),
         )
     )
@@ -143,18 +173,40 @@ def _ndcg_at_k(ranked_identities: list[tuple[str, str]], hidden: set[tuple[str, 
     return dcg / ideal if ideal else 0.0
 
 
+def _median_rank_percentile(ranked_identities: list[tuple[str, str]], hidden: set[tuple[str, str]]) -> float | None:
+    if not hidden:
+        return None
+    total = len(ranked_identities)
+    rank_lookup: dict[tuple[str, str], int] = {}
+    for index, identity in enumerate(ranked_identities, start=1):
+        rank_lookup.setdefault(identity, index)
+    percentiles: list[float] = []
+    for identity in sorted(hidden):
+        rank = rank_lookup.get(identity)
+        if rank is None or total <= 0:
+            percentiles.append(0.0)
+        elif total == 1:
+            percentiles.append(1.0)
+        else:
+            percentiles.append(1.0 - ((rank - 1) / (total - 1)))
+    return round(float(statistics.median(percentiles)), 6)
+
+
 def _list_metrics(
     ranked: list[tuple[dict[str, Any], float]],
     hidden: set[tuple[str, str]],
 ) -> dict[str, Any]:
     ranked_identities = [_candidate_identity(candidate) for candidate, _score in ranked]
     top = ranked[:TOP_N]
-    hits = [identity for identity in ranked_identities[:TOP_N] if identity in hidden]
+    hidden_count = len(hidden)
+
+    def hits_at(k: int) -> int:
+        return sum(1 for identity in ranked_identities[:k] if identity in hidden)
+
     first_hit_rank = next(
         (index for index, identity in enumerate(ranked_identities, start=1) if identity in hidden),
         None,
     )
-    hidden_count = len(hidden)
     genres: Counter[str] = Counter()
     for candidate, _score in top:
         for genre in candidate.get("genres", []) if isinstance(candidate.get("genres"), list) else []:
@@ -166,41 +218,96 @@ def _list_metrics(
     return {
         "hidden_count": hidden_count,
         "top_count": len(top),
-        "hits_at_20": len(hits),
-        "recall@20": round(len(hits) / hidden_count, 6) if hidden_count else None,
+        "hits_at_20": hits_at(20),
+        "recall@20": round(hits_at(20) / hidden_count, 6) if hidden_count else None,
+        "recall@50": round(hits_at(50) / hidden_count, 6) if hidden_count else None,
+        "recall@100": round(hits_at(100) / hidden_count, 6) if hidden_count else None,
         "ndcg@20": round(_ndcg_at_k(ranked_identities, hidden, TOP_N), 6) if hidden_count else None,
         "mrr": round(1.0 / first_hit_rank, 6) if first_hit_rank else (0.0 if hidden_count else None),
         "first_hit_rank": first_hit_rank,
+        "median_rank_percentile": _median_rank_percentile(ranked_identities, hidden),
         "distinct_genres": len(genres),
         "top_genre_share": round(max(genres.values()) / total_genre_mentions, 6) if total_genre_mentions else 0.0,
         "score_spread": round(max(scores) - min(scores), 6) if scores else 0.0,
     }
 
 
-def _evaluate_user_cutoff(
-    username: str,
-    history: list[dict[str, Any]],
-    hearts: list[dict[str, Any]],
-    library_candidates: list[dict[str, Any]],
-    variant: ScoringVariant,
-    cutoff_days: int,
-) -> dict[str, Any]:
-    holdout = _user_holdout(history, cutoff_days)
-    hidden_all: set[tuple[str, str]] = holdout["hidden_keys"]
-    watched_before: set[tuple[str, str]] = holdout["watched_before_keys"]
-    library_identities = {_candidate_identity(candidate) for candidate in library_candidates}
-    hidden = hidden_all & library_identities
-    hidden_movie = {identity for identity in hidden if identity[0] == "movie"}
-    hidden_tv = {identity for identity in hidden if identity[0] == "tv"}
+def _chance_mrr(eligible_count: int, hidden_count: int) -> float | None:
+    if hidden_count <= 0:
+        return None
+    if eligible_count <= 0 or hidden_count > eligible_count:
+        return 0.0
+    miss_probability = 1.0
+    expected = 0.0
+    for rank in range(1, eligible_count + 1):
+        remaining = eligible_count - rank + 1
+        if remaining <= 0:
+            break
+        hit_probability = miss_probability * (hidden_count / remaining)
+        expected += hit_probability / rank
+        non_hidden_remaining = (eligible_count - hidden_count) - (rank - 1)
+        if non_hidden_remaining <= 0:
+            break
+        miss_probability *= non_hidden_remaining / remaining
+        if miss_probability < 1e-12:
+            break
+    return round(expected, 6)
 
-    eligible = [
-        candidate
-        for candidate in library_candidates
-        if _candidate_identity(candidate) not in watched_before
-    ]
-    profile = variant.build_profile(username, holdout["training_history"], hearts)
-    scored = variant.rank_candidates(profile, eligible)
-    ranked = sorted(
+
+def _chance_metrics(eligible_count: int, hidden_count: int) -> dict[str, Any]:
+    if hidden_count <= 0:
+        return {
+            "hidden_count": 0,
+            "top_count": min(TOP_N, eligible_count),
+            "recall@20": None,
+            "recall@50": None,
+            "recall@100": None,
+            "ndcg@20": None,
+            "mrr": None,
+            "median_rank_percentile": None,
+        }
+    if eligible_count <= 0:
+        return {
+            "hidden_count": hidden_count,
+            "top_count": 0,
+            "recall@20": 0.0,
+            "recall@50": 0.0,
+            "recall@100": 0.0,
+            "ndcg@20": 0.0,
+            "mrr": 0.0,
+            "median_rank_percentile": 0.0,
+        }
+
+    def recall_at(k: int) -> float:
+        return round(min(k, eligible_count) / eligible_count, 6)
+
+    ideal_hits = min(hidden_count, TOP_N)
+    ideal_dcg = sum(1.0 / math.log2(index + 1) for index in range(1, ideal_hits + 1))
+    expected_dcg = (hidden_count / eligible_count) * sum(
+        1.0 / math.log2(index + 1) for index in range(1, min(TOP_N, eligible_count) + 1)
+    )
+    ndcg = expected_dcg / ideal_dcg if ideal_dcg else None
+    return {
+        "hidden_count": hidden_count,
+        "top_count": min(TOP_N, eligible_count),
+        "recall@20": recall_at(20),
+        "recall@50": recall_at(50),
+        "recall@100": recall_at(100),
+        "ndcg@20": round(ndcg, 6) if ndcg is not None else None,
+        "mrr": _chance_mrr(eligible_count, hidden_count),
+        "median_rank_percentile": 0.5,
+    }
+
+
+def _popularity_quality_score(candidate: dict[str, Any]) -> float:
+    rating = float(candidate.get("rating") or 0.0)
+    votes = max(0.0, float(candidate.get("vote_count") or 0.0))
+    popularity = max(0.0, float(candidate.get("popularity") or 0.0))
+    return round(2.0 * rating + math.log1p(votes) + math.log1p(popularity), 6)
+
+
+def _sort_ranked(scored: list[tuple[dict[str, Any], float]]) -> list[tuple[dict[str, Any], float]]:
+    return sorted(
         scored,
         key=lambda pair: (
             -float(pair[1]),
@@ -209,6 +316,83 @@ def _evaluate_user_cutoff(
             int(pair[0].get("media_id") or 0),
         ),
     )
+
+
+def _quality_rows(
+    eligible: list[dict[str, Any]],
+    hidden: set[tuple[str, str]],
+) -> dict[str, Any]:
+    hidden_movie = {identity for identity in hidden if identity[0] == "movie"}
+    hidden_tv = {identity for identity in hidden if identity[0] == "tv"}
+    scored = [
+        (candidate, _popularity_quality_score(candidate))
+        for candidate in eligible
+    ]
+    ranked = _sort_ranked(scored)
+    movie_ranked = [pair for pair in ranked if _candidate_identity(pair[0])[0] == "movie"]
+    tv_ranked = [pair for pair in ranked if _candidate_identity(pair[0])[0] == "tv"]
+    return {
+        "overall": _list_metrics(ranked, hidden),
+        "movie": _list_metrics(movie_ranked, hidden_movie),
+        "tv": _list_metrics(tv_ranked, hidden_tv),
+    }
+
+
+def _chance_rows(
+    eligible: list[dict[str, Any]],
+    hidden: set[tuple[str, str]],
+) -> dict[str, Any]:
+    counts = {
+        "overall": (len(eligible), len(hidden)),
+        "movie": (
+            sum(1 for candidate in eligible if _candidate_identity(candidate)[0] == "movie"),
+            sum(1 for identity in hidden if identity[0] == "movie"),
+        ),
+        "tv": (
+            sum(1 for candidate in eligible if _candidate_identity(candidate)[0] == "tv"),
+            sum(1 for identity in hidden if identity[0] == "tv"),
+        ),
+    }
+    return {
+        key: _chance_metrics(eligible_count, hidden_count)
+        for key, (eligible_count, hidden_count) in counts.items()
+    }
+
+
+def _evaluate_user_period(
+    username: str,
+    history: list[dict[str, Any]],
+    hearts: list[dict[str, Any]],
+    library_candidates: list[dict[str, Any]],
+    variant: ScoringVariant,
+    cutoff_days: int,
+    previous_days: int,
+) -> dict[str, Any]:
+    holdout = _user_holdout(history, cutoff_days, previous_days)
+    cutoff = holdout["cutoff"]
+    hidden_all: set[tuple[str, str]] = holdout["hidden_keys"]
+    watched_before: set[tuple[str, str]] = holdout["watched_before_keys"]
+    if cutoff is None:
+        available_candidates: list[dict[str, Any]] = []
+    else:
+        available_candidates = [
+            candidate
+            for candidate in library_candidates
+            if 0 < float(candidate.get("_library_added_at") or 0.0) <= cutoff
+        ]
+    available_identities = {_candidate_identity(candidate) for candidate in available_candidates}
+    hidden = hidden_all & available_identities
+    hidden_movie = {identity for identity in hidden if identity[0] == "movie"}
+    hidden_tv = {identity for identity in hidden if identity[0] == "tv"}
+
+    eligible = [
+        candidate
+        for candidate in available_candidates
+        if _candidate_identity(candidate) not in watched_before
+    ]
+    profile = variant.build_profile(username, holdout["training_history"], hearts)
+    scored = variant.rank_candidates(profile, eligible)
+    ranked = _sort_ranked(scored)
     movie_ranked = [pair for pair in ranked if _candidate_identity(pair[0])[0] == "movie"]
     tv_ranked = [pair for pair in ranked if _candidate_identity(pair[0])[0] == "tv"]
 
@@ -222,6 +406,8 @@ def _evaluate_user_cutoff(
         "overall": _list_metrics(ranked, hidden),
         "movie": _list_metrics(movie_ranked, hidden_movie),
         "tv": _list_metrics(tv_ranked, hidden_tv),
+        "chance": _chance_rows(eligible, hidden),
+        "popularity_quality_only": _quality_rows(eligible, hidden),
     }
 
 
@@ -231,79 +417,115 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 6)
 
 
+def _aggregate_metric_group(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "evaluations": len(entries),
+        "recall@20": _mean([entry["recall@20"] for entry in entries if entry.get("recall@20") is not None]),
+        "recall@50": _mean([entry["recall@50"] for entry in entries if entry.get("recall@50") is not None]),
+        "recall@100": _mean([entry["recall@100"] for entry in entries if entry.get("recall@100") is not None]),
+        "ndcg@20": _mean([entry["ndcg@20"] for entry in entries if entry.get("ndcg@20") is not None]),
+        "mrr": _mean([entry["mrr"] for entry in entries if entry.get("mrr") is not None]),
+        "median_rank_percentile": _mean(
+            [entry["median_rank_percentile"] for entry in entries if entry.get("median_rank_percentile") is not None]
+        ),
+        "distinct_genres": _mean(
+            [entry["distinct_genres"] for entry in entries if entry.get("distinct_genres") is not None]
+        ),
+        "top_genre_share": _mean(
+            [entry["top_genre_share"] for entry in entries if entry.get("top_genre_share") is not None]
+        ),
+        "score_spread": _mean([entry["score_spread"] for entry in entries if entry.get("score_spread") is not None]),
+    }
+
+
 def _aggregate_variant(
     users: dict[str, dict[str, dict[str, Any]]],
-    cutoff_days: tuple[int, ...],
+    periods: list[dict[str, Any]],
 ) -> dict[str, Any]:
     hidden_total = 0
     hidden_movie = 0
     hidden_tv = 0
     hidden_not_in_library = 0
     evaluations = 0
-    by_cutoff: dict[str, dict[str, int]] = {}
-    grouped: dict[str, list[dict[str, Any]]] = {"overall": [], "movie": [], "tv": []}
-    for label in [f"{days}d" for days in cutoff_days]:
-        by_cutoff[label] = {
+    by_period: dict[str, dict[str, int]] = {}
+    for period in periods:
+        by_period[period["label"]] = {
             "hidden_total": 0,
             "hidden_movie": 0,
             "hidden_tv": 0,
             "user_evaluations": 0,
         }
+    grouped: dict[str, list[dict[str, Any]]] = {"overall": [], "movie": [], "tv": []}
+    chance_grouped: dict[str, list[dict[str, Any]]] = {"overall": [], "movie": [], "tv": []}
+    quality_grouped: dict[str, list[dict[str, Any]]] = {"overall": [], "movie": [], "tv": []}
+
     for user_result in users.values():
-        for label, result in user_result.items():
+        for period in periods:
+            label = period["label"]
+            result = user_result[label]
             hidden_total += int(result["hidden_total"])
             hidden_movie += int(result["hidden_movie"])
             hidden_tv += int(result["hidden_tv"])
             hidden_not_in_library += int(result["hidden_not_in_library"])
-            by_cutoff[label]["hidden_total"] += int(result["hidden_total"])
-            by_cutoff[label]["hidden_movie"] += int(result["hidden_movie"])
-            by_cutoff[label]["hidden_tv"] += int(result["hidden_tv"])
+            by_period[label]["hidden_total"] += int(result["hidden_total"])
+            by_period[label]["hidden_movie"] += int(result["hidden_movie"])
+            by_period[label]["hidden_tv"] += int(result["hidden_tv"])
             if int(result["hidden_in_library"]) > 0:
                 evaluations += 1
-                by_cutoff[label]["user_evaluations"] += 1
+                by_period[label]["user_evaluations"] += 1
                 for group in ("overall", "movie", "tv"):
                     grouped[group].append(result[group])
+                    chance_grouped[group].append(result["chance"][group])
+                    quality_grouped[group].append(result["popularity_quality_only"][group])
 
     summary_groups: dict[str, Any] = {}
     for group in ("overall", "movie", "tv"):
-        entries = grouped[group]
-        summary_groups[group] = {
-            "evaluations": len(entries),
-            "recall@20": _mean([entry["recall@20"] for entry in entries if entry["recall@20"] is not None]),
-            "ndcg@20": _mean([entry["ndcg@20"] for entry in entries if entry["ndcg@20"] is not None]),
-            "mrr": _mean([entry["mrr"] for entry in entries if entry["mrr"] is not None]),
-            "distinct_genres": _mean([entry["distinct_genres"] for entry in entries]),
-            "top_genre_share": _mean([entry["top_genre_share"] for entry in entries]),
-            "score_spread": _mean([entry["score_spread"] for entry in entries]),
-        }
+        summary_groups[group] = _aggregate_metric_group(grouped[group])
     return {
         "hidden_total": hidden_total,
         "hidden_movie": hidden_movie,
         "hidden_tv": hidden_tv,
         "hidden_not_in_library": hidden_not_in_library,
         "evaluations_with_hidden": evaluations,
-        "by_cutoff": by_cutoff,
+        "by_period": by_period,
         **summary_groups,
+        "chance": {
+            group: _aggregate_metric_group(chance_grouped[group])
+            for group in ("overall", "movie", "tv")
+        },
+        "popularity_quality_only": {
+            group: _aggregate_metric_group(quality_grouped[group])
+            for group in ("overall", "movie", "tv")
+        },
     }
 
 
-def _sample_warnings(summary: dict[str, Any]) -> list[str]:
+def _sample_warnings(
+    summary: dict[str, Any],
+    *,
+    library_missing_added_date: int,
+) -> list[str]:
     warnings: list[str] = []
     if int(summary["hidden_movie"]) < SMALL_HOLDOUT_WARNING_THRESHOLD:
         warnings.append(
-            f"Only {summary['hidden_movie']} hidden movies across all users/cutoffs "
+            f"Only {summary['hidden_movie']} hidden movies across all users/periods "
             f"(threshold {SMALL_HOLDOUT_WARNING_THRESHOLD}); movie metrics are noisy and must not be sold as progress."
         )
     if int(summary["hidden_tv"]) < SMALL_HOLDOUT_WARNING_THRESHOLD:
         warnings.append(
-            f"Only {summary['hidden_tv']} hidden shows across all users/cutoffs "
+            f"Only {summary['hidden_tv']} hidden shows across all users/periods "
             f"(threshold {SMALL_HOLDOUT_WARNING_THRESHOLD}); show metrics are noisy and must not be sold as progress."
         )
     warnings.append(
         f"Holdout totals for this run: {summary['hidden_total']} hidden titles in library "
         f"({summary['hidden_movie']} movies, {summary['hidden_tv']} shows) across "
-        f"{summary['evaluations_with_hidden']} user/cutoff evaluations; treat differences at these counts as noise, not proof."
+        f"{summary['evaluations_with_hidden']} user/period evaluations; each title is counted once in "
+        "non-overlapping periods. Treat differences at these counts as noise, not proof."
     )
+    if library_missing_added_date:
+        warnings.append(
+            f"{library_missing_added_date} library item(s) had no DateCreated/DateAdded and were excluded as not provably available at any cutoff."
+        )
     return warnings
 
 
@@ -320,9 +542,11 @@ def evaluate_export(
     users_raw = export.get("users")
     if not isinstance(users_raw, list):
         raise ValueError("Export is missing the users list.")
-    library_candidates = _library_candidates(export.get("library", []) if isinstance(export.get("library"), list) else [])
+    library_items = export.get("library") if isinstance(export.get("library"), list) else []
+    library_candidates, missing_added_date = _library_candidates(library_items)
     if not library_candidates:
         raise ValueError("Export library has no usable movie or show candidates with provider ids.")
+    periods = _periods_from_cutoffs(cutoff_days)
 
     users_sorted = sorted(
         [user for user in users_raw if isinstance(user, dict)],
@@ -335,8 +559,10 @@ def evaluate_export(
     output: dict[str, Any] = {
         "schema": EXPORT_SCHEMA,
         "cutoffs_days": list(cutoff_days),
+        "periods": periods,
         "top_n": TOP_N,
         "library_titles": len(library_candidates),
+        "library_missing_added_date": missing_added_date,
         "variants": {},
     }
     first_summary: dict[str, Any] | None = None
@@ -348,18 +574,19 @@ def evaluate_export(
                 continue
             history = user.get("history") if isinstance(user.get("history"), list) else []
             hearts = user.get("hearts") if isinstance(user.get("hearts"), list) else []
-            cutoff_results: dict[str, Any] = {}
-            for days in cutoff_days:
-                cutoff_results[f"{int(days)}d"] = _evaluate_user_cutoff(
+            period_results: dict[str, Any] = {}
+            for period in periods:
+                period_results[period["label"]] = _evaluate_user_period(
                     username,
                     history,
                     hearts,
                     library_candidates,
                     variant,
-                    int(days),
+                    int(period["cutoff_days"]),
+                    int(period["previous_days"]),
                 )
-            user_results[username] = cutoff_results
-        summary = _aggregate_variant(user_results, cutoff_days)
+            user_results[username] = period_results
+        summary = _aggregate_variant(user_results, periods)
         if first_summary is None:
             first_summary = summary
         output["variants"][variant.name] = {
@@ -372,8 +599,13 @@ def evaluate_export(
         "hidden_movie": first_summary["hidden_movie"] if first_summary else 0,
         "hidden_tv": first_summary["hidden_tv"] if first_summary else 0,
         "evaluations_with_hidden": first_summary["evaluations_with_hidden"] if first_summary else 0,
+        "periods": len(periods),
     }
-    output["warnings"] = _sample_warnings(first_summary) if first_summary else []
+    output["warnings"] = (
+        _sample_warnings(first_summary, library_missing_added_date=missing_added_date)
+        if first_summary
+        else []
+    )
     return output
 
 
@@ -456,12 +688,17 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate_parser.add_argument(
         "--variants",
         default="baseline",
-        help="Comma-separated variant names. Known variants: baseline.",
+        help=(
+            "Comma-separated variant names. Known variants: baseline, step1_genre_vocab, "
+            "step2_history_decay, step2_halflife_30, step2_halflife_180, step3_separate_tastes, "
+            "step4_distinctiveness, combo_1_2, combo_1_2_halflife_30, combo_1_2_halflife_180, "
+            "combo_1_3, combo_1_2_3."
+        ),
     )
     evaluate_parser.add_argument(
         "--cutoffs",
         default=",".join(str(days) for days in DEFAULT_CUTOFF_DAYS),
-        help="Comma-separated holdout windows in days (default 14,30,90).",
+        help="Comma-separated period boundaries in days (default 14,30,90 giving non-overlapping 0-14d, 14-30d, 30-90d periods).",
     )
     evaluate_parser.add_argument("--output", type=Path, default=None, help="Optional report path; default stdout.")
     return parser

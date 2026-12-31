@@ -29,33 +29,57 @@ Evaluate an export:
 python -m app.judge evaluate --export household-export.json --variants baseline
 ```
 
-Optional flags: `--cutoffs 14,30,90` (holdout windows in days) and `--output report.json`.
+Optional flags: `--cutoffs 14,30,90` (period boundaries in days) and `--output report.json`.
 Without `--output` the JSON report goes to stdout. The same input always produces the same
-numbers.
+numbers. The exporter requests `DateCreated` for library items and playback history.
 
 ## Holdout method
 
-For each user and each cutoff window:
+For each user, the newest play is the anchor. `--cutoffs 14,30,90` creates **separate
+non-overlapping periods** so each hidden title is counted once:
 
-1. The anchor is the user's newest play. A title is **hidden** when its first play is after
-   `newest - cutoff_days`.
-2. The profile is built from plays at or before that cutoff, plus the exported hearts.
-3. Candidates are library movies and shows the user had not watched at or before the cutoff.
-4. The judge ranks those candidates and scores the hidden titles that exist in the library.
+* `0-14d`: first play in `(newest - 14d, newest]`, cutoff `newest - 14d`.
+* `14-30d`: first play in `(newest - 30d, newest - 14d]`, cutoff `newest - 30d`.
+* `30-90d`: first play in `(newest - 90d, newest - 30d]`, cutoff `newest - 90d`.
 
-`hidden_total` counts every hidden title, `hidden_in_library` counts those the library export
-can rank, and `hidden_not_in_library` reports the difference. Metrics use the in-library hidden
-titles. Hearts carry no favorite timestamp in the Jellyfin export and are used as-is.
+For each period:
+
+1. The profile is built from plays at or before the period cutoff, plus the exported hearts.
+2. Candidates are library movies and shows with `DateCreated` (or `DateAdded`) at or before
+   the cutoff that the user had not watched at or before the cutoff. Items without a parseable
+   added date are excluded as not provably available and counted in
+   `library_missing_added_date` / the report warnings.
+3. The hidden titles must also have been added to the library at or before the cutoff; those
+   without proof of availability are reported in `hidden_not_in_library`.
+4. The judge ranks the eligible candidates and scores the hidden titles that exist in the
+   library at the cutoff.
+
+`hidden_total` counts every hidden title in the period, `hidden_in_library` counts those the
+library export can rank at the cutoff, and `hidden_not_in_library` reports the difference.
+Metrics use the in-library hidden titles. Hearts carry no favorite timestamp in the Jellyfin
+export and are used as-is.
 
 ## Metrics
 
-Per user and cutoff, reported for `overall`, `movie` and `tv` separately:
+Per user and period, reported for `overall`, `movie` and `tv` separately:
 
-* `recall@20`, `ndcg@20`, `mrr` and `first_hit_rank` over the hidden in-library titles.
+* `recall@20`, `recall@50`, `recall@100`, `ndcg@20`, `mrr` and `first_hit_rank` over the
+  hidden in-library titles.
+* `median_rank_percentile`: median across hidden titles of `1 - (rank - 1) / (N - 1)` where
+  rank is 1-based position in the ranked eligible list of N candidates (1.0 = top, 0.0 =
+  bottom; missing hidden titles count as 0.0).
 * `distinct_genres`, `top_genre_share` (share of the most common genre among top-20 genre
   mentions) and `score_spread` (top-20 max score minus min score) for list variety and spread.
 
-The summary averages each user/cutoff evaluation that had at least one hidden title.
+Every period result and summary also includes two reference rows independent of the variant:
+
+* `chance`: expected metrics for a uniformly random order of the eligible candidates
+  (`recall@k = min(k, N) / N`, expected NDCG@20, exact expected MRR, median percentile 0.5).
+* `popularity_quality_only`: ranking eligible candidates only by `2 * rating +
+  log1p(vote_count) + log1p(popularity)` with deterministic title tie-breaks.
+
+The summary averages each user/period evaluation that had at least one in-library hidden
+title.
 
 ## Noise warning
 
@@ -67,7 +91,11 @@ Treat differences at these counts as noise, not progress.
 
 `baseline` wraps the current production scoring unchanged: newest 40 episode plays
 (the pre-step-2 default frozen in the judge even though new installs now default to full
-history), the 12-play recent window, the global genre cap and the existing `format_fit`. Later scoring steps add named variants to the
-registry in `app/core/scoring.py`. A variant replaces baseline only where the judge shows a
-gain, behind the `scoring_version` setting added with those steps; the default stays `baseline`
+history), the 12-play recent window, the global genre cap and the existing `format_fit`.
+Named variants in `app/core/scoring.py`: `step1_genre_vocab`, `step2_history_decay`,
+`step2_halflife_30`, `step2_halflife_180`, `step3_separate_tastes`,
+`step4_distinctiveness`, `combo_1_2`, `combo_1_2_halflife_30`, `combo_1_2_halflife_180`,
+`combo_1_3` and `combo_1_2_3`. Combination variants are tested to contain the earlier
+behaviours they build on. A variant replaces baseline only where the judge shows a gain,
+behind the `scoring_version` setting added with those steps; the default stays `baseline`
 until the live baseline has been reviewed.

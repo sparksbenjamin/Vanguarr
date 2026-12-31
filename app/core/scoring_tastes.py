@@ -75,6 +75,7 @@ def build_separate_tastes_profile(
     hearts: list[dict[str, Any]],
     *,
     min_titles: int = MIN_SEPARATE_MEDIA_TYPE_TITLES,
+    profile_builder: Any = None,
 ) -> dict[str, Any]:
     """Build a joint profile plus per-media-type profiles when each side is thick enough.
 
@@ -82,14 +83,15 @@ def build_separate_tastes_profile(
     falls back to the joint profile for that media type.
     """
 
-    joint_profile = _baseline_build_profile(username, history, hearts)
+    builder = profile_builder or _baseline_build_profile
+    joint_profile = builder(username, history, hearts)
     taste_profiles: dict[str, dict[str, Any] | None] = {}
     taste_sources: dict[str, str] = {}
     for media_type in ("movie", "tv"):
         type_history = [item for item in history if _media_type(item) == media_type]
         type_hearts = [item for item in hearts if _media_type(item) == media_type]
         if _distinct_title_count(type_history) >= max(1, int(min_titles)):
-            type_profile = _baseline_build_profile(username, type_history, type_hearts)
+            type_profile = builder(username, type_history, type_hearts)
             if type_profile.get("primary_genres") or type_profile.get("top_genres"):
                 taste_profiles[media_type] = type_profile
                 taste_sources[media_type] = "separate"

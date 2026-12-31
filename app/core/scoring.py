@@ -10,11 +10,19 @@ from typing import Any, Callable
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from app.core.genre_vocab import canonical_genre, canonical_genres
+from app.core.scoring_composites import (
+    build_combo_1_2,
+    build_combo_1_2_3,
+    build_combo_1_3,
+    rank_combo_1_2,
+    rank_combo_1_2_3,
+    rank_combo_1_3,
+)
 from app.core.scoring_distinctiveness import (
     build_distinctiveness_profile,
     rank_distinctiveness_candidates,
 )
-from app.core.scoring_history import build_full_history_decayed_profile
+from app.core.scoring_history import build_full_history_decayed_profile, DEFAULT_HALF_LIFE_DAYS
 from app.core.scoring_tastes import build_separate_tastes_profile, rank_separate_tastes_candidates
 from app.core.services import VanguarrService
 
@@ -198,6 +206,33 @@ def step4_distinctiveness_build_profile(
     return build_distinctiveness_profile(username, history, hearts)
 
 
+def _step2_halflife_builder(half_life_days: int):
+    def builder(
+        username: str,
+        history: list[dict[str, Any]],
+        hearts: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return build_full_history_decayed_profile(
+            username,
+            history,
+            hearts,
+            half_life_days=half_life_days,
+        )
+
+    return builder
+
+
+def _combo_1_2_builder(half_life_days: int):
+    def builder(
+        username: str,
+        history: list[dict[str, Any]],
+        hearts: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return build_combo_1_2(username, history, hearts, half_life_days=half_life_days)
+
+    return builder
+
+
 @dataclass(frozen=True)
 class ScoringVariant:
     name: str
@@ -254,6 +289,48 @@ VARIANTS: dict[str, ScoringVariant] = {
         ),
         build_profile=step4_distinctiveness_build_profile,
         rank_candidates=rank_distinctiveness_candidates,
+    ),
+    "step2_halflife_30": ScoringVariant(
+        name="step2_halflife_30",
+        description="Step 2 with a 30-day history-decay half-life instead of 90 days.",
+        build_profile=_step2_halflife_builder(30),
+        rank_candidates=baseline_rank_candidates,
+    ),
+    "step2_halflife_180": ScoringVariant(
+        name="step2_halflife_180",
+        description="Step 2 with a 180-day history-decay half-life instead of 90 days.",
+        build_profile=_step2_halflife_builder(180),
+        rank_candidates=baseline_rank_candidates,
+    ),
+    "combo_1_2": ScoringVariant(
+        name="combo_1_2",
+        description="Steps 1+2 combined: canonical genre vocabulary on full-history time-decayed profiles and candidates.",
+        build_profile=build_combo_1_2,
+        rank_candidates=rank_combo_1_2,
+    ),
+    "combo_1_2_halflife_30": ScoringVariant(
+        name="combo_1_2_halflife_30",
+        description="Steps 1+2 combined with a 30-day history-decay half-life.",
+        build_profile=_combo_1_2_builder(30),
+        rank_candidates=rank_combo_1_2,
+    ),
+    "combo_1_2_halflife_180": ScoringVariant(
+        name="combo_1_2_halflife_180",
+        description="Steps 1+2 combined with a 180-day history-decay half-life.",
+        build_profile=_combo_1_2_builder(180),
+        rank_candidates=rank_combo_1_2,
+    ),
+    "combo_1_3": ScoringVariant(
+        name="combo_1_3",
+        description="Steps 1+3 combined: canonical genre vocabulary plus separate movie/show taste profiles.",
+        build_profile=build_combo_1_3,
+        rank_candidates=rank_combo_1_3,
+    ),
+    "combo_1_2_3": ScoringVariant(
+        name="combo_1_2_3",
+        description="Steps 1+2+3 combined: canonical genres, full-history time decay, separate movie/show taste profiles.",
+        build_profile=build_combo_1_2_3,
+        rank_candidates=rank_combo_1_2_3,
     ),
 }
 

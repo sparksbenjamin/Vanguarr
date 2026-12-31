@@ -126,7 +126,7 @@ class JellyfinClient(BaseAPIClient):
                 "sortOrder": "Descending",
                 "fields": (
                     "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,"
-                    "PremiereDate,SeriesName,SeriesId,Taglines,UserData"
+                    "PremiereDate,SeriesName,SeriesId,Taglines,UserData,DateCreated"
                 ),
             }
             payload = await self._request("GET", "/Items", params=params)
@@ -261,7 +261,7 @@ class JellyfinClient(BaseAPIClient):
                 "sortBy": "SortName",
                 "sortOrder": "Ascending",
                 "fields": (
-                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate,Path"
+                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate,DateCreated,Path"
                 ),
             }
             if user_id:
