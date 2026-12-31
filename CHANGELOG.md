@@ -13,6 +13,7 @@ All notable changes to Vanguarr are tracked here.
 * Fixed Library Sync indexing only a handful of movies when Jellyfin's default box set collapsing answered `/Items` queries with `BoxSet` rows instead of the real titles. The Jellyfin library, playback history, resumable and favourite queries now ask for uncollapsed items, so playable movies and series hidden inside box sets are indexed and available to profiles, suggestions and the candidate filters.
 * Library Sync no longer rewrites every library row on every run; unchanged rows get a single bulk `last_seen_at` refresh, making no-change syncs much lighter.
 * Bounded Plex history metadata fetches to 6 concurrent requests, matching TMDb enrichment, so long Plex histories no longer send hundreds of simultaneous requests to the Plex server.
+* Fixed the Jellyfin plugin's Suggested Movies and Suggested Shows views resolving no items when suggestions matched Gelato on-demand titles; the plugin now accepts `LocationType.Remote` items as well as local library files, while still rejecting channel, virtual and pathless items.
 
 ## [0.2.2] - 2026-04-14
 
