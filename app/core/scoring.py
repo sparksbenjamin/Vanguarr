@@ -24,7 +24,9 @@ from app.core.scoring_distinctiveness import (
 )
 from app.core.scoring_history import build_full_history_decayed_profile, DEFAULT_HALF_LIFE_DAYS
 from app.core.scoring_tastes import build_separate_tastes_profile, rank_separate_tastes_candidates
+from app.core.v040_candidates import CANDIDATE_SOURCES
 from app.core.v040_ranking import (
+    make_part3_ablation_ranker,
     rank_part3_candidate_sources,
     rank_part3_candidates,
     rank_part4_candidate_ranking,
@@ -379,6 +381,20 @@ VARIANTS: dict[str, ScoringVariant] = {
         rank_with_context=rank_first_release_candidates,
     ),
 }
+
+for _ablation_source in CANDIDATE_SOURCES:
+    _ablation_default, _ablation_context = make_part3_ablation_ranker(_ablation_source)
+    _ablation_name = f"v040_ablate_{_ablation_source}"
+    VARIANTS[_ablation_name] = ScoringVariant(
+        name=_ablation_name,
+        description=(
+            f"V-040 part 3 ablation: candidate sources with the {_ablation_source} source dropped "
+            "and the remaining five sources equally weighted, evaluated movies and shows apart."
+        ),
+        build_profile=baseline_build_profile,
+        rank_candidates=_ablation_default,
+        rank_with_context=_ablation_context,
+    )
 
 
 def get_variant(name: str) -> ScoringVariant:

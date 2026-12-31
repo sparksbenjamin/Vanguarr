@@ -98,10 +98,17 @@ history), the 12-play recent window, the global genre cap and the existing `form
 Named variants in `app/core/scoring.py`: `step1_genre_vocab`, `step2_history_decay`,
 `step2_halflife_30`, `step2_halflife_180`, `step3_separate_tastes`,
 `step4_distinctiveness`, `combo_1_2`, `combo_1_2_halflife_30`, `combo_1_2_halflife_180`,
-`combo_1_3`, `combo_1_2_3`, `v040_part3_candidates`, `v040_part4_ranking` and
-`v040_movies_part3`. Combination variants are tested to contain the earlier behaviours they
-build on. A variant replaces baseline only where the judge shows a gain, behind the
-`scoring_version` setting; the default stays `baseline` until Ben flips it.
+`combo_1_3`, `combo_1_2_3`, `v040_part3_candidates`, `v040_part4_ranking`,
+`v040_movies_part3` and the six `v040_ablate_<source>` variants (`franchise_cast_theme`,
+`tmdb_recommendations`, `similar_taste_people`, `household`, `popular`, `new`). Combination
+variants are tested to contain the earlier behaviours they build on. A variant replaces
+baseline only where the judge shows a gain, behind the `scoring_version` setting; the default
+stays `baseline` until Ben flips it.
+
+The ablation variants drop one candidate source at a time, redistribute equal weight across
+the remaining five sources, keep movies and shows reported apart, and record
+`v040_ablation_dropped` on every pick. Run them in one report with the other rows, for
+example `--variants baseline,v040_part3_candidates,v040_ablate_household,...`.
 
 `v040_movies_part3` is the first-release production variant: movies use part 3 equal-weight
 source scores (z-scored per media type and calibrated to a 0-1 display score for existing

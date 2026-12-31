@@ -108,6 +108,62 @@ def rank_part3_candidates(
     return _rank_with_source_scores(candidates, source_scores)
 
 
+def rank_part3_ablated(
+    profile_summary: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    context: dict[str, Any] | None,
+    *,
+    dropped_source: str,
+) -> list[tuple[dict[str, Any], float]]:
+    del profile_summary
+    if dropped_source not in CANDIDATE_SOURCES:
+        raise ValueError(f"Unknown candidate source for ablation: {dropped_source}")
+    source_scores = candidate_source_scores(candidates, context=context or {})
+    active_sources = [source for source in CANDIDATE_SOURCES if source != dropped_source]
+    weight = 1.0 / len(active_sources)
+    weights_by_media_type = {
+        media_type: {
+            source: (0.0 if source == dropped_source else weight)
+            for source in CANDIDATE_SOURCES
+        }
+        for media_type in ("movie", "tv")
+    }
+    ranked = _rank_with_source_scores(
+        candidates,
+        source_scores,
+        weights_by_media_type=weights_by_media_type,
+    )
+    for candidate, _score in ranked:
+        features = candidate.setdefault("recommendation_features", {})
+        features["v040_ablation_dropped"] = dropped_source
+    return ranked
+
+
+def make_part3_ablation_ranker(dropped_source: str) -> tuple[
+    Any,
+    Any,
+]:
+    def rank_context(
+        profile_summary: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        context: dict[str, Any] | None = None,
+    ) -> list[tuple[dict[str, Any], float]]:
+        return rank_part3_ablated(
+            profile_summary,
+            candidates,
+            context,
+            dropped_source=dropped_source,
+        )
+
+    def rank_default(
+        profile_summary: dict[str, Any],
+        candidates: list[dict[str, Any]],
+    ) -> list[tuple[dict[str, Any], float]]:
+        return rank_context(profile_summary, candidates, context={})
+
+    return rank_default, rank_context
+
+
 def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> list[float]:
     size = len(vector)
     augmented = [
@@ -455,6 +511,8 @@ __all__ = [
     "equal_weights",
     "fit_ranking_weights",
     "fit_weights_from_samples",
+    "make_part3_ablation_ranker",
+    "rank_part3_ablated",
     "rank_part3_candidate_sources",
     "rank_part3_candidates",
     "rank_part4_candidate_ranking",
