@@ -252,8 +252,10 @@ line using only the score parts and facts passed in. Only eligible own-history t
 offered: movies watched for at least half their runtime and shows with at least two real
 episodes; for each shown title the few watched titles that drove its score (same franchise,
 shared people, TMDb related, theme match) come first, then the most watched and recent titles
-- never an alphabet cut. The model must lead with an offered watched title, stay at or under
-110 characters and never cite vote counts, ratings or numbered scores. With an empty history
+- never an alphabet cut. The model must take the watched title the built-in reason already
+chose (`builtin_watched_title`, still the at-most-3 spread chosen for the stored list),
+lead with it, stay at or under 110 characters and never cite vote counts, ratings or
+numbered scores. With an empty history
 no line may claim watching or liking and popularity boilerplate ("Popular in the household",
 "TMDb favorite") is rejected; the model instead describes what the title is from its facts
 (year, media type, genres, overview). Every quoted, based-on or unquoted library title in

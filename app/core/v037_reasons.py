@@ -478,6 +478,27 @@ def _entry_reason_text(entry: dict[str, Any]) -> str:
     ).casefold()
 
 
+def _builtin_watched_title(reason: Any) -> str:
+    """Watched title named by the built-in code reason, or '' when it names none."""
+    text = _clean_text(reason)
+    if not text:
+        return ""
+    patterns = (
+        r"^Same franchise as\s+(.+)$",
+        r"^Because you watched\s+(.+)$",
+        r"^With\s+.+?\s+from\s+(.+)$",
+        r"^From the creator of\s+(.+)$",
+    )
+    for part in [piece.strip() for piece in text.split(";") if piece.strip()]:
+        for pattern in patterns:
+            match = re.match(pattern, part, re.I)
+            if match:
+                title = match.group(1).strip().strip("\"'“”").strip()
+                if title:
+                    return title
+    return ""
+
+
 def _driver_score(entry: dict[str, Any], shown: dict[str, Any] | None, watched: dict[str, Any], reason_text: str) -> float:
     score = 0.0
     watched_title = _clean_text(watched.get("title"))
@@ -515,6 +536,7 @@ def _offered_watched(
     """Per-entry drivers + baseline, and the global offered list (drivers first)."""
     baseline = _baseline_order(eligible)
     baseline_names = [record["title"] for record in baseline]
+    by_title = {record["title"].casefold(): record["title"] for record in eligible}
     drivers_by_entry: dict[str, list[str]] = {}
     offered_by_entry: dict[str, list[str]] = {}
     driver_names_global: list[str] = []
@@ -522,6 +544,9 @@ def _offered_watched(
         entry_id = str(entry.get("id") or "")
         shown = _entry_record(entry, context)
         reason_text = _entry_reason_text(entry)
+        parsed_builtin = _builtin_watched_title(entry.get("code_reason"))
+        builtin_title = by_title.get(parsed_builtin.casefold(), "") if parsed_builtin else ""
+        entry["_builtin_watched"] = builtin_title
         ranked: list[tuple[float, int, float, str]] = []
         for record in eligible:
             score = _driver_score(entry, shown, record, reason_text)
@@ -537,15 +562,22 @@ def _offered_watched(
             )
         ranked.sort()
         drivers: list[str] = []
-        by_title = {record["title"].casefold(): record["title"] for record in eligible}
         for _neg_score, _neg_count, _neg_recent, title_key in ranked:
             name = by_title.get(title_key)
             if name and name not in drivers:
                 drivers.append(name)
             if len(drivers) >= MAX_DRIVERS_PER_SHOWN:
                 break
+        if builtin_title:
+            # The model must take the watched title the built-in reason chose.
+            drivers = [builtin_title] + [
+                name for name in drivers if name.casefold() != builtin_title.casefold()
+            ]
+            drivers = drivers[:MAX_DRIVERS_PER_SHOWN]
         drivers_by_entry[entry_id] = drivers
         offered = list(drivers)
+        if builtin_title and builtin_title not in offered:
+            offered.insert(0, builtin_title)
         for name in baseline_names:
             if len(offered) >= MAX_OFFERED_PER_SHOWN:
                 break
@@ -667,9 +699,12 @@ def build_reason_messages(
         "actually watched and may be named; never name or quote any other title (the shown title "
         "itself is allowed). For every shown title, its 'watched_titles' lists the few watched "
         "titles that drove its score first, then the most watched and recent ones; prefer its "
-        "'driving_watched_titles'. When watched_titles is non-empty, every reason MUST start "
-        "with 'Because you watched <one offered watched title>: ' and then explain using the "
-        "passed facts/score parts. When watched_titles is empty, NEVER claim the account watched, "
+        "'driving_watched_titles'. When 'builtin_watched_title' is non-empty, your reason MUST "
+        "start with 'Because you watched <builtin_watched_title>: ' and use that exact watched "
+        "title (the built-in reason chose it; do not pick a different watched title), keeping "
+        "the built-in spread of at most 3 lines per watched title. When watched_titles is "
+        "non-empty, every reason MUST start with 'Because you watched <one offered watched "
+        "title>: ' and then explain using the passed facts/score parts. When watched_titles is empty, NEVER claim the account watched, "
         "liked, loved or enjoyed anything and never say 'you watched/liked/enjoy'; do NOT use "
         "'Popular in the household', 'household favorite' or 'TMDB favorite' boilerplate on "
         "every line; instead say what the title is from its facts (year, media type, genres, "
@@ -694,6 +729,7 @@ def build_reason_messages(
                 "overview": entry.get("overview", ""),
                 "score_parts": entry.get("score_parts", {}),
                 "code_reason": entry.get("code_reason", ""),
+                "builtin_watched_title": entry.get("_builtin_watched", ""),
                 "watched_titles": list(entry.get("_offered_watched", [])),
                 "driving_watched_titles": list(entry.get("_driving_watched", [])),
             }
@@ -785,6 +821,7 @@ def _validate_reason_detail(
     other_usernames: Iterable[str] = (),
     library_titles: Iterable[str] = (),
     shown_title: str = "",
+    builtin_watched_title: str = "",
 ) -> tuple[tuple[str, list[str]] | None, str]:
     """Validate one model reason; returns ((cleaned reason, based_on_titles) | None, code)."""
     if not isinstance(raw, dict):
@@ -850,8 +887,12 @@ def _validate_reason_detail(
     # boilerplate is not allowed while a better watched-title line is possible.
     if _HOUSEHOLD.search(reason):
         return None, "household_with_history"
-    if _leading_watched_title(reason, history_lookup) is None:
+    lead_title = _leading_watched_title(reason, history_lookup)
+    if lead_title is None:
         return None, "missing_watched_lead"
+    builtin = _clean_text(builtin_watched_title)
+    if builtin and lead_title != builtin.casefold():
+        return None, "wrong_builtin_watched_title"
     return (reason, based), "ok"
 
 
@@ -862,6 +903,7 @@ def validate_reason(
     other_usernames: Iterable[str] = (),
     library_titles: Iterable[str] = (),
     shown_title: str = "",
+    builtin_watched_title: str = "",
 ) -> tuple[str, list[str]] | None:
     """Validate one model reason; returns (cleaned reason, based_on_titles) or None."""
     result, _code = _validate_reason_detail(
@@ -870,6 +912,7 @@ def validate_reason(
         other_usernames=other_usernames,
         library_titles=library_titles,
         shown_title=shown_title,
+        builtin_watched_title=builtin_watched_title,
     )
     return result
 
@@ -916,6 +959,7 @@ def parse_reason_answer(
             other_usernames=other_usernames,
             library_titles=library_titles,
             shown_title=str(entry.get("title") or ""),
+            builtin_watched_title=str(entry.get("_builtin_watched") or ""),
         )
         if validated is None:
             reject(code)
@@ -1002,6 +1046,7 @@ def _reason_cache_key(entry: dict[str, Any], model_name: str) -> str:
         "overview": entry.get("overview", ""),
         "score_parts": entry.get("score_parts", {}),
         "code_reason": entry.get("code_reason", ""),
+        "builtin_watched_title": entry.get("_builtin_watched", ""),
         "watched_titles": list(entry.get("_offered_watched", [])),
         "driving_watched_titles": list(entry.get("_driving_watched", [])),
     }
@@ -1160,6 +1205,7 @@ async def run_list_reasons(
                         other_usernames=other_usernames,
                         library_titles=library_context.get("known_titles", []),
                         shown_title=str(entry.get("title") or ""),
+                        builtin_watched_title=str(entry.get("_builtin_watched") or ""),
                     )
                     if validated is not None:
                         reasons_by_id[entry_id] = validated[0]

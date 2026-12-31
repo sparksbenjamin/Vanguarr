@@ -810,3 +810,156 @@ def test_runs_at_most_three_accounts_in_parallel(tmp_path) -> None:
     assert result["detail"]["decorated"] == 5
     assert harness.llm.max_active <= 3
     assert harness.llm.max_active >= 2
+
+
+def test_builtin_watched_title_parser_handles_all_built_in_reasons() -> None:
+    parse = v037_reasons._builtin_watched_title
+    assert parse("Same franchise as Heat") == "Heat"
+    assert parse("Because you watched The Pitt") == "The Pitt"
+    assert parse("With Al Pacino from Heat") == "Heat"
+    assert parse("From the creator of The Pitt") == "The Pitt"
+    assert parse("Popular in the household") == ""
+    assert parse("Available in your library") == ""
+
+
+def test_model_takes_the_watched_title_the_builtin_reason_chose(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_session(
+        key="other-film-watch",
+        item_id="other-film-item",
+        title="Other Film",
+        started_at=datetime(2025, 11, 1, 20, 0, 0),
+    )
+    with harness.session_factory() as session:
+        heat2 = session.scalar(select(SuggestedMedia).where(SuggestedMedia.title == "Heat 2"))
+        heat2.reasoning = "Same franchise as Other Film"
+        heat2.payload_json = json.dumps(
+            {
+                "title_key": "movie:2",
+                "recipe": {"reasons": ["Same franchise as Other Film"], "group_contributions": {"content": 1.0}},
+            }
+        )
+        crime = session.scalar(select(SuggestedMedia).where(SuggestedMedia.title == "Crime Show"))
+        crime.reasoning = "Because you watched Heat"
+        crime.payload_json = json.dumps(
+            {
+                "title_key": "tv:10",
+                "recipe": {"reasons": ["Because you watched Heat"], "group_contributions": {"related": 1.0}},
+            }
+        )
+        session.commit()
+
+    def wrong_lead(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "Because you watched Heat: same crime themes.",
+                        "based_on_titles": ["Heat"],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = wrong_lead
+    result = harness.run()
+    prompt = _prompt(harness.llm.calls[0])
+    shown = {item["title"]: item for item in prompt["shown"]}
+    assert shown["Heat 2"]["builtin_watched_title"] == "Other Film"
+    assert shown["Heat 2"]["driving_watched_titles"][0] == "Other Film"
+    assert shown["Crime Show"]["builtin_watched_title"] == "Heat"
+    assert "builtin_watched_title" in harness.llm.calls[0]["messages"][0]["content"]
+    assert result["detail"]["rejections"].get("wrong_builtin_watched_title") == 1
+    rows = {row.title: row for row in harness.suggested()}
+    assert rows["Heat 2"].reasoning == "Same franchise as Other Film"
+    assert rows["Crime Show"].reasoning == "Because you watched Heat: same crime themes."
+
+    def right_leads(messages):
+        payload = json.loads(messages[1]["content"])
+        out = []
+        for entry in payload["shown"]:
+            lead = entry["builtin_watched_title"]
+            out.append(
+                {
+                    "id": entry["id"],
+                    "reason": f"Because you watched {lead}: same crime themes.",
+                    "based_on_titles": [lead],
+                }
+            )
+        return json.dumps({"reasons": out})
+
+    harness.llm.answer_fn = right_leads
+    result = harness.run()
+    rows = {row.title: row for row in harness.suggested()}
+    assert rows["Heat 2"].reasoning == "Because you watched Other Film: same crime themes."
+    assert rows["Crime Show"].reasoning == "Because you watched Heat: same crime themes."
+    assert result["detail"]["decorated"] == 2
+
+
+def test_model_keeps_builtin_watched_title_spread_cap_of_three(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_session(
+        key="other-film-watch",
+        item_id="other-film-item",
+        title="Other Film",
+        started_at=datetime(2025, 11, 1, 20, 0, 0),
+    )
+    with harness.session_factory() as session:
+        session.execute(delete(SuggestedMedia))
+        session.execute(delete(StremioCatalogItem))
+        for pos in range(4):
+            builtin = "Heat" if pos < 3 else "Other Film"
+            session.add(
+                SuggestedMedia(
+                    jellyfin_user_id="alex-id",
+                    username="alex",
+                    rank=pos + 1,
+                    media_type="movie",
+                    title=f"Cap Film {pos}",
+                    overview="A crime film.",
+                    production_year=2025,
+                    score=2.0 - pos * 0.1,
+                    reasoning=f"Same franchise as {builtin}",
+                    payload_json=json.dumps(
+                        {
+                            "title_key": f"movie:{300 + pos}",
+                            "recipe": {
+                                "reasons": [f"Same franchise as {builtin}"],
+                                "group_contributions": {"content": 1.0},
+                            },
+                        }
+                    ),
+                )
+            )
+        session.commit()
+
+    def follows_builtin(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": f"Because you watched {shown['builtin_watched_title']}: same themes.",
+                        "based_on_titles": [shown["builtin_watched_title"]],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = follows_builtin
+    result = harness.run()
+    assert result["detail"]["decorated"] == 4
+    rows = harness.suggested()
+    counts: dict[str, int] = {}
+    for row in rows:
+        names = [name for name in ("Heat", "Other Film") if name.casefold() in row.reasoning.casefold()]
+        assert names
+        chosen = max(names, key=len)
+        assert row.reasoning.startswith(f"Because you watched {chosen}:")
+        counts[chosen] = counts.get(chosen, 0) + 1
+    assert counts == {"Heat": 3, "Other Film": 1}
