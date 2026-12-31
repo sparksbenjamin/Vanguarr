@@ -19,6 +19,7 @@ from app.core.scoring import ScoringVariant, get_variant, parse_timestamp
 from app.core.services import VanguarrService
 from app.core.settings import Settings
 from app.core.v040_liking import viewing_record_lookup
+from app.core.v041_phantom import filter_phantom_history_items
 from app.core.v041_replay import evaluate_v041_replay_file
 
 
@@ -690,6 +691,7 @@ async def collect_jellyfin_export(client: Any) -> dict[str, Any]:
         if not username or not user_id:
             continue
         history = await client.get_playback_history(user_id)
+        history = filter_phantom_history_items(history)
         hearts = await client.get_favorite_items(user_id)
         exported_users.append(
             {

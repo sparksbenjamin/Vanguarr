@@ -124,6 +124,12 @@ def _fixture() -> tuple[list[dict], dict[str, dict], dict]:
     }
     events = [
         {
+            "event_id": "e0", "media_type": "movie", "title_key": "movie:99",
+            "episode_key": None, "started_at": "2025-11-20T20:00:00Z",
+            "finish_share": 0.9, "source": "playback_reporting",
+            "is_tiny": False, "is_autoplay": False, "is_invalid": False,
+        },
+        {
             "event_id": "e1", "media_type": "movie", "title_key": "movie:1",
             "episode_key": None, "started_at": "2025-12-01T20:00:00Z",
             "finish_share": 0.9, "source": "playback_reporting",
@@ -156,6 +162,7 @@ def _fixture() -> tuple[list[dict], dict[str, dict], dict]:
         "viewing": {
             "events": events,
             "titles": {
+                "movie:99": {"first_real_start": "2025-11-20T20:00:00Z"},
                 "movie:1": {"first_real_start": "2025-12-01T20:00:00Z"},
                 "tv:10": {"first_real_start": "2025-12-02T20:00:00Z"},
             },
@@ -277,9 +284,9 @@ def test_recipe_excludes_watched_blocked_and_child_restricted_titles() -> None:
 
 def test_recipe_works_without_tmdb_facts_and_marks_thin_profiles() -> None:
     library = [
-        _title("movie:1", "movie", "One", genres=["Thriller"], overview="A bank heist crew."),
-        _title("movie:2", "movie", "Two", genres=["Thriller"], overview="Another bank heist crew."),
-        _title("movie:3", "movie", "Three", genres=["Drama"], overview="A farm family."),
+        {**_title("movie:1", "movie", "One", genres=["Thriller"], overview="A bank heist crew."), "community_rating": 7.0},
+        {**_title("movie:2", "movie", "Two", genres=["Thriller"], overview="Another bank heist crew."), "community_rating": 8.5},
+        {**_title("movie:3", "movie", "Three", genres=["Drama"], overview="A farm family."), "community_rating": 5.0},
     ]
     payload = {
         "username": "alex",

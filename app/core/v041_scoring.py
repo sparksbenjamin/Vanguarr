@@ -6,6 +6,8 @@ import math
 import re
 from typing import Any, Iterable, Sequence
 
+from app.core.v041_phantom import is_phantom_viewing_event
+
 
 RECIPE_GROUPS: tuple[str, ...] = (
     "content",
@@ -25,6 +27,7 @@ GROUP_SIGNALS: dict[str, tuple[str, ...]] = {
 }
 SIGNAL_CLIP = 12.0
 GROUP_CLIP = 4.0
+STARTER_LIMIT_PER_TYPE = 20
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "when", "where",
     "their", "there", "they", "them", "then", "than", "have", "has", "was", "were",
@@ -370,6 +373,8 @@ def _user_viewing(viewing: Any) -> tuple[list[dict[str, Any]], dict[str, dict[st
 def _is_real_event(event: dict[str, Any]) -> bool:
     if not isinstance(event, dict):
         return False
+    if is_phantom_viewing_event(event):
+        return False
     if event.get("is_tiny") or event.get("is_autoplay") or event.get("is_invalid"):
         return False
     return parse_iso_timestamp(event.get("started_at")) > 0
@@ -609,6 +614,91 @@ def _household_signal(
     return signal
 
 
+def _starter_quality(index: RecipeIndex, position: int) -> float:
+    facts = index.facts[position]
+    for value in (facts.get("vote_average"), index.titles[position].get("community_rating")):
+        if value in (None, ""):
+            continue
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            continue
+        if numeric > 0:
+            return numeric
+    return 0.0
+
+
+def _starter_entries(
+    index: RecipeIndex,
+    candidate_keys: Sequence[str],
+    signals: dict[str, list[float]],
+    media_type: str,
+) -> list[dict[str, Any]]:
+    positions = [
+        index.index_by_key[key]
+        for key in candidate_keys
+        if index.media_type_by_index[index.index_by_key[key]] == media_type
+    ]
+    if not positions:
+        return []
+    household_raw = [float(signals["household"][position]) for position in positions]
+    popularity_raw = [float(index.popular_signal[position]) for position in positions]
+    quality_raw = [_starter_quality(index, position) for position in positions]
+    household_z = _zscore(household_raw)
+    popularity_z = _zscore(popularity_raw)
+    quality_z = _zscore(quality_raw)
+    order = sorted(
+        range(len(positions)),
+        key=lambda offset: (
+            -(
+                household_z[offset]
+                + popularity_z[offset]
+                + quality_z[offset]
+            ),
+            -quality_raw[offset],
+            -popularity_raw[offset],
+            str(index.titles[positions[offset]].get("title") or "").casefold(),
+            str(index.titles[positions[offset]]["title_key"]),
+        ),
+    )[:STARTER_LIMIT_PER_TYPE]
+    entries: list[dict[str, Any]] = []
+    for rank, offset in enumerate(order, start=1):
+        position = positions[offset]
+        title = index.titles[position]
+        score = round(
+            household_z[offset] + popularity_z[offset] + quality_z[offset],
+            9,
+        )
+        reasons: list[str] = []
+        if household_raw[offset] > 0:
+            reasons.append("household favorite")
+        if index.vote_counts[position] > 0:
+            reasons.append(
+                f"popular on TMDb ({int(index.vote_counts[position])} votes)"
+            )
+        if quality_raw[offset] > 0:
+            reasons.append(f"rated {quality_raw[offset]:.1f}")
+        if not reasons:
+            reasons.append("available in your library")
+        entries.append(
+            {
+                "title_key": str(title["title_key"]),
+                "media_type": media_type,
+                "title": str(title.get("title") or ""),
+                "score": score,
+                "rank": rank,
+                "label": "starter",
+                "starter_components": {
+                    "household": round(household_z[offset], 9),
+                    "popularity": round(popularity_z[offset], 9),
+                    "quality": round(quality_z[offset], 9),
+                },
+                "reasons": reasons,
+            }
+        )
+    return entries
+
+
 def _group_score_for_indices(
     signals: dict[str, list[float]],
     indices: list[int],
@@ -787,12 +877,16 @@ def score_recipe(
                 candidate_keys.append(cleaned)
                 seen_candidates.add(cleaned)
 
-    weights, mood_weights, watched_count = _profile_weights(
+    weights, mood_weights, _watched_count = _profile_weights(
         index,
         events,
         cutoff_ts=cutoff_ts,
         reference_ts=effective_reference,
     )
+    really_watched_title_keys = {
+        title_key for _stamp, _event, title_key in real_events
+    }
+    watched_count = len(really_watched_title_keys)
     signals = index.profile_signals(weights, mood_weights)
     signals["household"] = _household_signal(
         index,
@@ -801,6 +895,24 @@ def score_recipe(
         cutoff_ts=effective_reference,
         blocked=blocked,
     )
+
+    if watched_count < 3:
+        starter_titles: list[dict[str, Any]] = []
+        for media_type in ("movie", "tv"):
+            starter_titles.extend(
+                _starter_entries(index, candidate_keys, signals, media_type)
+            )
+        return {
+            "schema": "vanguarr.v041.recipe_result.v1",
+            "username": username,
+            "cutoff_at": cutoff_at,
+            "thin_profile": True,
+            "starter_list": True,
+            "starter_limit_per_type": STARTER_LIMIT_PER_TYPE,
+            "candidate_count": len(candidate_keys),
+            "groups": list(RECIPE_GROUPS),
+            "titles": starter_titles,
+        }
 
     titles_out: list[dict[str, Any]] = []
     by_media_type: dict[str, list[str]] = defaultdict(list)
@@ -862,6 +974,7 @@ def score_recipe(
                     "title": str(title.get("title") or ""),
                     "score": round(totals[pos], 9),
                     "rank": ranks[pos],
+                    "label": "recipe",
                     "group_contributions": {
                         group: round(contributions[pos].get(group, 0.0), 9)
                         for group in RECIPE_GROUPS
@@ -883,6 +996,7 @@ def score_recipe(
         "cutoff_at": cutoff_at,
         "thin_profile": watched_count < 3,
         "starter_list": watched_count < 3,
+        "starter_limit_per_type": STARTER_LIMIT_PER_TYPE,
         "candidate_count": len(candidate_keys),
         "groups": list(RECIPE_GROUPS),
         "titles": titles_out,
@@ -1034,9 +1148,9 @@ def score_recipe_for_judge_context(
         features = dict(updated.get("recommendation_features") or {})
         features["deterministic_score"] = score
         if score_info:
-            features["v041_group_contributions"] = score_info["group_contributions"]
-            features["v041_signal_scores"] = score_info["signal_scores"]
-            features["v041_reasons"] = score_info["reasons"]
+            features["v041_group_contributions"] = score_info.get("group_contributions", {})
+            features["v041_signal_scores"] = score_info.get("signal_scores", {})
+            features["v041_reasons"] = score_info.get("reasons", [])
         updated["recommendation_features"] = features
         ranked.append((updated, score))
     ranked.sort(

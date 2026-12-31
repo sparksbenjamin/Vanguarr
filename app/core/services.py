@@ -27,6 +27,7 @@ from app.core import heart_requests, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
+    PlaybackSession,
     RequestOutcomeEvent,
     RequestedMedia,
     RequestedMediaSupporter,
@@ -43,6 +44,7 @@ from app.core.prompts import (
 )
 from app.core.run_summary import failed_user_summary_suffix
 from app.core.settings import Settings
+from app.core.v041_phantom import filter_phantom_history_items
 
 
 logger = logging.getLogger("vanguarr.service")
@@ -1703,6 +1705,7 @@ class VanguarrService:
                 self.media_server.get_playback_history(user_id, None),
                 self._load_user_favorite_items(user_id, username=current_username),
             )
+            history = self._filter_phantom_playback_history(current_username, history)
             baseline_history, holdout_history = self._split_history_for_backtest(history, cutoff_ts=cutoff_ts)
             return {
                 "user": user,
@@ -2176,6 +2179,7 @@ class VanguarrService:
                         user["Id"],
                         self._playback_history_limit(),
                     )
+                    history = self._filter_phantom_playback_history(current_username, history)
                     favorite_items = await self._load_user_favorite_items(str(user["Id"] or ""), username=current_username)
                     watch_sync = self.sync_watched_request_outcomes_from_history(
                         username=current_username,
@@ -4657,6 +4661,7 @@ class VanguarrService:
             jellyfin_user_id,
             self._playback_history_limit(),
         )
+        history = self._filter_phantom_playback_history(current_username, history)
         favorite_items = await self._load_user_favorite_items(jellyfin_user_id, username=current_username)
         stored_profile = self.profile_store.read_payload(current_username)
         profile_payload, recommendation_seeds, should_persist = await self._prepare_runtime_profile_payload(
@@ -5914,6 +5919,45 @@ class VanguarrService:
                 current_username=username,
             ),
             cutoff=cutoff,
+        )
+
+    def _filter_phantom_playback_history(
+        self,
+        username: str,
+        history: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        items = [item for item in history if isinstance(item, dict)]
+        provider = str(getattr(self.settings, "media_server_provider", "jellyfin") or "jellyfin").strip().lower()
+        if provider != "jellyfin":
+            return items
+        session_item_ids: set[str] = set()
+        session_series_ids: set[str] = set()
+        try:
+            with self.session_scope() as session:
+                rows = list(
+                    session.scalars(
+                        select(PlaybackSession).where(PlaybackSession.username == username)
+                    )
+                )
+                for row in rows:
+                    if bool(getattr(row, "is_invalid", False)):
+                        continue
+                    item_id = str(getattr(row, "item_id", "") or "").strip()
+                    series_id = str(getattr(row, "series_id", "") or "").strip()
+                    if item_id:
+                        session_item_ids.add(item_id)
+                    if series_id:
+                        session_series_ids.add(series_id)
+        except Exception:
+            logger.debug(
+                "Phantom playback filter could not read local sessions for user=%s",
+                username,
+                exc_info=True,
+            )
+        return filter_phantom_history_items(
+            items,
+            session_item_ids=session_item_ids,
+            session_series_ids=session_series_ids,
         )
 
     @classmethod
@@ -7936,6 +7980,7 @@ class VanguarrService:
             str(user.get("Id") or ""),
             self._playback_history_limit(),
         )
+        history = self._filter_phantom_playback_history(current_username, history)
         favorite_items = await self._load_user_favorite_items(str(user.get("Id") or ""), username=current_username)
         stored_profile = existing_payload if isinstance(existing_payload, dict) else self.profile_store.read_payload(current_username)
         runtime_profile_kwargs: dict[str, Any] = {}

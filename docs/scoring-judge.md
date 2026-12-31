@@ -131,7 +131,13 @@ over the candidate set and clipped at +/-12, each group standardized and clipped
 equal-weight summed, movies and shows ranked apart, both history kinds feeding both lists.
 The recipe consumes library titles, merged viewing events, household events and optional
 TMDb facts; no MovieLens or text embeddings are used, watched/blocked/inaccessible titles
-are excluded, and thin profiles carry the `starter_list` flag. `SCORING_VERSION=v041_recipe`
+are excluded. A history item with no play count, no last-played date and no local session is
+not a play (phantom Gelato series are dropped from the profile and from "already watched",
+so they can be suggested); the same rule is applied after Jellyfin history reads on the
+profile, suggestion and Decision Engine paths. Profiles with fewer than 3 really watched
+titles get the labelled `starter_list` instead of empty scores: up to 20 movies and 20 shows
+ranked by household favorites (within that person's allowed/blocked limits), popularity and
+quality, never empty when eligible library titles exist. `SCORING_VERSION=v041_recipe`
 is available as an opt-in value with `baseline` still the default; Decision Engine keeps
 today's scoring.
 
