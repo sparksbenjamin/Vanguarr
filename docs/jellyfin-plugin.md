@@ -156,7 +156,8 @@ Those webhooks act as nudges for refresh behavior, but Jellyfin's indexed librar
 If you are testing from a local checkout, Jellyfin can also read a hosted copy of:
 
 * [`jellyfin-plugin/manifest.json`](../jellyfin-plugin/manifest.json)
-* [`jellyfin-plugin/dist/vanguarr-1.2.5.0.zip`](../jellyfin-plugin/dist/vanguarr-1.2.5.0.zip)
+* [`jellyfin-plugin/dist/vanguarr-1.2.5.0.zip`](../jellyfin-plugin/dist/vanguarr-1.2.5.0.zip) (Jellyfin 10.11)
+* [`jellyfin-plugin/dist/vanguarr-1.2.6.0-jf12.3.zip`](../jellyfin-plugin/dist/vanguarr-1.2.6.0-jf12.3.zip) (Jellyfin 12.3)
 
 To rebuild the plugin zips locally:
 

@@ -230,3 +230,41 @@ def test_plex_history_items_fetch_all_pages_when_full_history_enabled() -> None:
     assert len(calls) == 2
     assert calls[0]["X-Plex-Container-Start"] == 0
     assert calls[1]["X-Plex-Container-Start"] == 2
+
+
+def test_plex_metadata_fetch_bounds_concurrency_and_records_failures(caplog) -> None:
+    settings = Settings(
+        media_server_provider="plex",
+        plex_base_url="http://plex:32400",
+        plex_api_token="secret-token",
+        plex_client_identifier="vanguarr-tests",
+    )
+    client = PlexClient(settings)
+    state = {"active": 0, "peak": 0}
+    failed_key = "25"
+
+    async def fake_get_metadata_item(rating_key: str) -> dict[str, object]:
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        try:
+            await asyncio.sleep(0.02)
+            if rating_key == failed_key:
+                raise RuntimeError("metadata unavailable")
+            return {"ratingKey": rating_key, "title": f"Item {rating_key}"}
+        finally:
+            state["active"] -= 1
+
+    client._get_metadata_item = fake_get_metadata_item  # type: ignore[method-assign]
+    keys = {str(index) for index in range(50)}
+
+    metadata_map = asyncio.run(client._fetch_metadata_map(keys))
+
+    assert asyncio.run(client._fetch_metadata_map(set())) == {}
+    assert state["peak"] == client.metadata_fetch_concurrency
+    assert state["peak"] <= 6
+    assert list(metadata_map) == sorted(keys)
+    assert metadata_map[failed_key] == {}
+    assert metadata_map["0"] == {"ratingKey": "0", "title": "Item 0"}
+    assert metadata_map["49"] == {"ratingKey": "49", "title": "Item 49"}
+    assert f"Plex metadata enrichment skipped rating_key={failed_key}" in caplog.text
+    assert "metadata unavailable" in caplog.text

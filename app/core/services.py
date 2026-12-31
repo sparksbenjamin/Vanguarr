@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
-from sqlalchemy import and_, delete, desc, func, or_, select
+from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api import stremio as stremio_catalog
@@ -3792,6 +3792,7 @@ class VanguarrService:
                     for row in session.scalars(select(LibraryMedia).where(LibraryMedia.source_provider == "jellyfin"))
                 }
 
+                unchanged_row_ids: list[int] = []
                 for payload in normalized_payloads:
                     media_server_id = str(payload["media_server_id"])
                     row = existing_rows.get(media_server_id)
@@ -3813,6 +3814,7 @@ class VanguarrService:
                             changed = True
                         else:
                             unchanged += 1
+                            unchanged_row_ids.append(int(row.id))
 
                     if changed:
                         row.media_type = str(payload["media_type"])
@@ -3828,8 +3830,8 @@ class VanguarrService:
                         row.imdb_id = payload["imdb_id"]
                         row.content_fingerprint = str(payload["content_fingerprint"])
                         row.payload_json = str(payload["payload_json"])
-                    row.state = "available"
-                    row.last_seen_at = now
+                        row.state = "available"
+                        row.last_seen_at = now
                     indexed += 1
 
                 if allow_removals:
@@ -3839,6 +3841,14 @@ class VanguarrService:
                         row.state = "removed"
                         removed += 1
                         material_changes += 1
+
+                if unchanged_row_ids:
+                    session.execute(
+                        update(LibraryMedia)
+                        .where(LibraryMedia.id.in_(unchanged_row_ids))
+                        .values(last_seen_at=now)
+                        .execution_options(synchronize_session=False)
+                    )
 
             if self.settings.suggestions_enabled:
                 if material_changes > 0:

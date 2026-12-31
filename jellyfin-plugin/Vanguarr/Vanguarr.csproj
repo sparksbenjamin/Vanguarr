@@ -19,9 +19,9 @@
        A 12.3 server accepts every manifest entry whose targetAbi is not above it and installs the
        highest version, so this build has to carry a higher version than the 10.11 build. -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <Version>1.2.5.0</Version>
-    <AssemblyVersion>1.2.5.0</AssemblyVersion>
-    <FileVersion>1.2.5.0</FileVersion>
+    <Version>1.2.6.0</Version>
+    <AssemblyVersion>1.2.6.0</AssemblyVersion>
+    <FileVersion>1.2.6.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net9.0'">
