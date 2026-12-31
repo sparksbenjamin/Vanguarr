@@ -172,7 +172,13 @@ def test_jellyfin_items_queries_disable_box_set_collapse_and_normalizer_drops_bo
     items_payload = {"Items": [box_set_row, *movie_rows], "TotalRecordCount": 3}
 
     async def fake_request(method: str, path: str, params=None, **kwargs):
-        calls.append((path, dict(params or {})))
+        params = dict(params or {})
+        calls.append((path, params))
+        if params.get("ids"):
+            wanted = str(params["ids"])
+            return {
+                "Items": [row for row in [box_set_row, *movie_rows] if row.get("Id") == wanted]
+            }
         return items_payload
 
     client._request = fake_request  # type: ignore[method-assign]
@@ -184,8 +190,11 @@ def test_jellyfin_items_queries_disable_box_set_collapse_and_normalizer_drops_bo
 
     for items in (library_items, history_items, resumable_items, favorite_items):
         assert [item["Id"] for item in items] == ["boxset-1", "movie-1", "movie-2"]
-    assert len(calls) == 4
-    for path, params in calls:
+    metadata_calls = [params for _path, params in calls if params.get("ids")]
+    assert [params["ids"] for params in metadata_calls] == ["movie-1", "movie-2"]
+    direct_calls = [(path, params) for path, params in calls if not params.get("ids")]
+    assert len(direct_calls) == 4
+    for path, params in direct_calls:
         assert path == "/Items"
         assert params["collapseBoxSetItems"] == "false"
         assert "Movie" in str(params["includeItemTypes"])

@@ -83,6 +83,36 @@ What those settings do:
 * `Refresh Interval` controls how long Jellyfin caches resolved suggestions
 * `Suggestion Limit` caps how many items Jellyfin resolves per user
 
+## Quiet Handover: Streamed Copy To Local Copy
+
+When a title exists twice in the library - a Gelato streamed copy (`gelato://stub/...`, Jellyfin `LocationType` Remote) and a real local file - the plugin can hand the title over: move every user's watch state onto the local copy, check it reads back, and remove the streamed copy. The task is `Vanguarr handover` in Jellyfin's scheduled tasks (category `Vanguarr`).
+
+It is off by default and safe by default:
+
+* `Enable the handover task` (`HandoverEnabled`, default off) - while off the task reads nothing and changes nothing.
+* `Report only (change nothing)` (`HandoverReportOnly`, default on) - while on the task only writes a report of what it would do.
+* `Settling time (minutes)` (`HandoverSettlingMinutes`, default 30) - how long the local item and its file must have been quiet before a handover touches it.
+* `Handover interval (minutes)` (`HandoverIntervalMinutes`, default 15) - the default schedule when Jellyfin first registers the task.
+
+What a handover does for one movie, in order:
+
+1. Match the streamed item to its local twin by provider id (TMDb, IMDb, TVDb). A local copy that does not carry the provider id yet cannot be matched, so streamed movies with no local twin are left alone: the report counts them and lists the first 25 in `UnmatchedStreamedMoviesSample`.
+2. Wait until the local item is settled: the file exists and is not empty, the file and the item were both changed more than the settling time ago, the item has a runtime and probed media streams, and no session is playing or holding either item.
+3. Merge each user's state without ever overwriting with less: played if either side is played, the higher play count, the later last-played date with its resume position (equal dates keep the further position), a heart if either side has one, a rating if either side has one (the local value wins a tie), and an audio or subtitle choice only when the local item had none and the streamed choice still matches a stream on the local file by language and codec.
+4. Write a snapshot to the journal before anything is written.
+5. Copy the merged state onto the local item and read it back from the database. A mismatch is retried once from the snapshot and then aborts the title (nothing is removed).
+6. Re-check that no session started, point playlists and collections at the local item (Jellyfin 12.3 build; the 10.11 build logs that it left links alone), zero the streamed item's own user-data rows so nothing valuable can park on a detached placeholder, and remove the streamed item (never a file - a streamed item has none).
+7. Read the local item's state back again after the removal. Anything that changed is restored from the saved snapshot and checked again.
+
+Two files land in the plugin data folder (`<jellyfin data dir>/vanguarr/`):
+
+* `handover-report.json` - the latest run: each streamed movie with a local copy, its gates (`Blockers`), every user's local, streamed and merged state, the playlists and collections that point at it, and the summary counts.
+* `handover-journal.json` - one entry per handed-over title: the snapshot taken before the first write (`LocalBefore`, `RemoteBefore`, `Merged`) and the outcome (`verified_and_removed`, `restored_after_removal`, `aborted_read_back_mismatch`, `aborted_active_session`, `delete_failed`), plus what the local item read back after copying and after removal. It is the record to restore from if a handover ever needs undoing.
+
+Shows are **report only**, by Ben's decision: Gelato's "Add missing seasons and episodes to your own series" option stays off, so there is no show write path at all. A streamed series sitting next to a local series is listed in the report with its episode counts and how many episode pairs carry streamed watch state; a streamed show or episode is never removed and nothing on a show is written.
+
+Before turning the write path on for a live server, run the task in report-only mode, read `handover-report.json`, then switch `Report only` off.
+
 ## First Run
 
 The plugin needs Vanguarr to have actual indexed library data and user profiles to work with.
@@ -156,8 +186,8 @@ Those webhooks act as nudges for refresh behavior, but Jellyfin's indexed librar
 If you are testing from a local checkout, Jellyfin can also read a hosted copy of:
 
 * [`jellyfin-plugin/manifest.json`](../jellyfin-plugin/manifest.json)
-* [`jellyfin-plugin/dist/vanguarr-1.2.7.0-jf10.11.zip`](../jellyfin-plugin/dist/vanguarr-1.2.7.0-jf10.11.zip) (Jellyfin 10.11)
-* [`jellyfin-plugin/dist/vanguarr-1.2.8.0-jf12.3.zip`](../jellyfin-plugin/dist/vanguarr-1.2.8.0-jf12.3.zip) (Jellyfin 12.3)
+* [`jellyfin-plugin/dist/vanguarr-1.2.9.0-jf10.11.zip`](../jellyfin-plugin/dist/vanguarr-1.2.9.0-jf10.11.zip) (Jellyfin 10.11)
+* [`jellyfin-plugin/dist/vanguarr-1.2.10.0-jf12.3.zip`](../jellyfin-plugin/dist/vanguarr-1.2.10.0-jf12.3.zip) (Jellyfin 12.3)
 
 To rebuild the plugin zips locally:
 
