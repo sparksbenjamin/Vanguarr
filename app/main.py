@@ -759,7 +759,10 @@ async def settings_save(request: Request) -> RedirectResponse:
     # Jellyfin entered on the settings page later (fresh install): index the empty library now
     # instead of waiting for the next cron run.
     try:
-        from app.core.v041_lists import kickoff_library_sync_if_empty
+        from app.core.v041_lists import (
+            kickoff_library_sync_if_empty,
+            kickoff_viewing_record_if_import_pending,
+        )
 
         started_names = kickoff_library_sync_if_empty(
             request.app.state.vanguarr,
@@ -768,6 +771,11 @@ async def settings_save(request: Request) -> RedirectResponse:
         )
         if started_names:
             saved_message = f"{saved_message} Library Sync started for the empty library."
+            kickoff_viewing_record_if_import_pending(
+                request.app.state.vanguarr,
+                request.app.state.background_runner,
+                source="settings_save",
+            )
     except Exception:  # noqa: BLE001 - the library kickoff must never fail the save
         logging.getLogger("vanguarr").exception("Library Sync kickoff after settings save failed")
 

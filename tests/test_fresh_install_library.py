@@ -7,7 +7,7 @@ import logging
 from urllib.parse import parse_qs, unquote_plus, urlparse
 from test_v041_lists import ALICE_ID, MOVIE_OWNED, Harness, fake_scorer
 
-from app.core import background_runner, v041_lists
+from app.core import background_runner, v041_lists, viewing_record
 
 
 class _Runner:
@@ -16,6 +16,10 @@ class _Runner:
 
     def launch_library_sync(self, *, source: str = "manual"):
         self.launched.append(("library_sync", source))
+        return True, "queued"
+
+    def launch_viewing_record(self, *, source: str = "manual"):
+        self.launched.append(("viewing_record", source))
         return True, "queued"
 
 
@@ -296,3 +300,121 @@ def test_settings_save_toast_names_the_library_sync_with_the_kickoff_path_live(
         assert toast.startswith(f"Saved {page.title.lower()} settings.")
         assert "Library Sync kickoff after settings save failed" not in caplog.text
         assert "UnboundLocalError" not in caplog.text
+
+
+def test_kickoff_viewing_record_starts_only_when_import_is_pending(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    assert viewing_record.import_pending(harness.service) is True
+    runner = _Runner()
+    assert v041_lists.kickoff_viewing_record_if_import_pending(
+        harness.service, runner, source="settings_save"
+    ) == ["viewing_record"]
+    assert runner.launched == [("viewing_record", "settings_save")]
+
+    # Import already complete: nothing starts.
+    harness.set_import_state("complete")
+    runner = _Runner()
+    assert v041_lists.kickoff_viewing_record_if_import_pending(harness.service, runner) == []
+    assert runner.launched == []
+
+    # Viewing Record off: nothing starts.
+    harness.set_import_state("pending")
+    off = Harness(tmp_path / "off", viewing_record_enabled=False)
+    runner = _Runner()
+    assert v041_lists.kickoff_viewing_record_if_import_pending(off.service, runner) == []
+
+    # Media server not configured yet: nothing starts.
+    unconfigured = Harness(
+        tmp_path / "unconfigured", jellyfin_base_url=None, jellyfin_api_key=None
+    )
+    runner = _Runner()
+    assert v041_lists.kickoff_viewing_record_if_import_pending(unconfigured.service, runner) == []
+
+
+def test_first_library_sync_retry_success_starts_pending_viewing_record(tmp_path) -> None:
+    async def scenario() -> None:
+        harness = Harness(tmp_path)
+        runner = background_runner.BackgroundEngineRunner(harness.service)
+        launches: list[str] = []
+        runner.launch_viewing_record = (  # type: ignore[method-assign]
+            lambda *, source="manual": (launches.append(source) or (True, "queued"))
+        )
+
+        class _Done:
+            def result(self):
+                return {"status": "success", "indexed": 0, "added": 0}
+
+        # A successful first sync that was a retry starts the pending play-history import.
+        runner._library_sync_was_retry = True
+        runner._handle_completion("library_sync", "Library Sync", _Done())  # type: ignore[arg-type]
+        assert launches == ["library_sync_retry"]
+        assert runner._library_sync_was_retry is False
+
+        # A normal (non-retry) successful sync does not launch the viewing record.
+        harness2 = Harness(tmp_path / "normal")
+        runner2 = background_runner.BackgroundEngineRunner(harness2.service)
+        launches2: list[str] = []
+        runner2.launch_viewing_record = (  # type: ignore[method-assign]
+            lambda *, source="manual": (launches2.append(source) or (True, "queued"))
+        )
+        runner2._handle_completion("library_sync", "Library Sync", _Done())  # type: ignore[arg-type]
+        assert launches2 == []
+
+        # Firing a retry marks the run as a retry; another failure keeps retrying with backoff.
+        runner3 = background_runner.BackgroundEngineRunner(Harness(tmp_path / "retry").service)
+        started = []
+        runner3.launch_library_sync = (  # type: ignore[method-assign]
+            lambda *, source="manual": (started.append(source) or (True, "queued"))
+        )
+        runner3._launch_first_library_sync_retry()
+        assert runner3._library_sync_was_retry is True
+        assert started == ["first_sync_retry"]
+
+    asyncio.run(scenario())
+
+
+def test_settings_save_also_launches_pending_viewing_record_with_library_sync(
+    tmp_path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    import app.main as main_module
+
+    with TestClient(main_module.app) as client:
+        app = main_module.app
+        runner = app.state.background_runner
+        launches: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            main_module,
+            "apply_runtime_settings",
+            lambda app_arg, *, force=False: main_module.current_settings(app_arg, force=force),
+        )
+        monkeypatch.setattr(v041_lists, "_library_title_count", lambda service: 0)
+        monkeypatch.setattr(v041_lists, "_jellyfin_ready", lambda settings: True)
+        monkeypatch.setattr(viewing_record, "import_pending", lambda service: True)
+        monkeypatch.setattr(
+            runner,
+            "launch_library_sync",
+            lambda *, source="manual": (launches.append(("library_sync", source)) or (True, "queued")),
+        )
+        monkeypatch.setattr(
+            runner,
+            "launch_viewing_record",
+            lambda *, source="manual": (launches.append(("viewing_record", source)) or (True, "queued")),
+        )
+        app.state.settings.manager.save_settings(
+            {"library_sync_enabled": True, "viewing_record_enabled": True}, []
+        )
+        settings = main_module.current_settings(app, force=True)
+        page = main_module.get_settings_page_or_404("tuning")
+        form: dict[str, str] = {"settings_section_slug": "tuning"}
+        for field in page.fields:
+            if field.input_type == "checkbox":
+                if getattr(settings, field.key, False):
+                    form[field.key] = "on"
+                continue
+            form[field.key] = str(getattr(settings, field.key, "") or "")
+        response = client.post("/settings/save", data=form, follow_redirects=False)
+        assert response.status_code == 303
+        assert ("library_sync", "settings_save") in launches
+        assert ("viewing_record", "settings_save") in launches

@@ -134,6 +134,33 @@ def kickoff_library_sync_if_empty(
     return []
 
 
+def kickoff_viewing_record_if_import_pending(
+    service: Any, runner: Any, *, source: str = "library_sync"
+) -> list[str]:
+    """Start the viewing-record import when it is pending and its sources are usable.
+
+    Used when the first Library Sync starts from the settings page or succeeds after a retry:
+    the play history should not wait for its own 5-minute cron run.
+    """
+    try:
+        from app.core import viewing_record
+
+        settings = _settings_of(service)
+        if not bool(getattr(settings, "viewing_record_enabled", True)):
+            return []
+        if not _jellyfin_ready(settings):
+            return []
+        if not viewing_record.import_pending(service):
+            return []
+    except Exception:  # noqa: BLE001 - a failed check must not block the library kickoff
+        return []
+    started, _message = runner.launch_viewing_record(source=source)
+    if started:
+        logger.info("Playback history import is pending; Viewing Record started (%s).", source)
+        return ["viewing_record"]
+    return []
+
+
 def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """Whether the V-041 first fill has been reached, plus what is waiting right now.
 
@@ -1013,6 +1040,7 @@ __all__ = [
     "fill_status",
     "kickoff_fill_if_pending",
     "kickoff_library_sync_if_empty",
+    "kickoff_viewing_record_if_import_pending",
     "library_sync_needed",
     "react_to_scoring_version_change",
     "recipe_owns_lists",

@@ -24,6 +24,7 @@ class BackgroundEngineRunner:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._library_sync_retry_handle: asyncio.TimerHandle | None = None
         self._library_sync_retry_delay = 0.0
+        self._library_sync_was_retry = False
 
     def launch_profile_architect(
         self,
@@ -256,9 +257,12 @@ class BackgroundEngineRunner:
         source: str,
         job_factory: Callable[[], Awaitable[dict[str, Any]]],
     ) -> tuple[bool, str]:
-        if engine_name == "library_sync" and self._library_sync_retry_handle is not None:
-            self._library_sync_retry_handle.cancel()
-            self._library_sync_retry_handle = None
+        if engine_name == "library_sync":
+            if self._library_sync_retry_handle is not None:
+                self._library_sync_retry_handle.cancel()
+                self._library_sync_retry_handle = None
+            if source != "first_sync_retry":
+                self._library_sync_was_retry = False
         existing_task = self._tasks.get(engine_name)
         if existing_task is not None and not existing_task.done():
             logger.info("%s launch skipped because a run is already in progress.", label)
@@ -338,8 +342,17 @@ class BackgroundEngineRunner:
         if engine_name == "viewing_record":
             self._continue_viewing_record_import(result)
         if engine_name == "library_sync":
+            was_retry = self._library_sync_was_retry
+            self._library_sync_was_retry = False
             self._retry_first_library_sync_if_needed(result)
             self._kick_library_facts_after_sync(result)
+            status_value = (
+                str((result or {}).get("status") or "").strip().lower()
+                if isinstance(result, dict)
+                else ""
+            )
+            if was_retry and status_value in {"success", "partial"}:
+                self._kick_viewing_record_if_import_pending("library_sync_retry")
         if engine_name in {"v041_lists", "suggested_for_you"}:
             self._kick_list_reasons()
 
@@ -410,7 +423,24 @@ class BackgroundEngineRunner:
             return
         started, _message = self.launch_library_sync(source="first_sync_retry")
         if started:
+            self._library_sync_was_retry = True
             logger.info("Retrying the first Library Sync after its earlier failure.")
+
+    def _kick_viewing_record_if_import_pending(self, source: str = "library_sync") -> None:
+        """Start the pending play-history import when the first library sync lands."""
+        try:
+            from app.core import v041_lists
+
+            started = v041_lists.kickoff_viewing_record_if_import_pending(
+                self.service, self, source=source
+            )
+            if started:
+                logger.info(
+                    "First Library Sync landed; pending play-history import started (%s).",
+                    source,
+                )
+        except Exception:  # noqa: BLE001 - a failed kick must not break the runner
+            return
 
     def _kick_library_facts_after_sync(self, result: Any) -> None:
         """New titles added by a library sync get their TMDb facts right away."""

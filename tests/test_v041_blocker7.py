@@ -379,9 +379,16 @@ def test_settings_save_switches_the_recipe_and_back(tmp_path, monkeypatch) -> No
             main_module.apply_runtime_settings(app, force=True)
 
 
-def test_legacy_stremio_path_applies_the_parental_filter_for_baseline_users(tmp_path) -> None:
-    harness = Harness(tmp_path, recipe=False, stremio_catalog_min_score=0.0, tmdb_candidate_enrichment_limit=0)
-    assert harness.settings.scoring_version == "baseline"
+@pytest.mark.parametrize("recipe", [False, True])
+def test_legacy_stremio_path_applies_the_parental_filter_while_lists_are_written(
+    tmp_path, recipe
+) -> None:
+    harness = Harness(tmp_path, recipe=recipe, stremio_catalog_min_score=0.0, tmdb_candidate_enrichment_limit=0)
+    assert harness.settings.scoring_version == ("v041_recipe" if recipe else "baseline")
+    if recipe:
+        # Recipe active but the first fill is incomplete (import not confirmed): the older
+        # writer still writes the Stremio lists meanwhile.
+        assert v041_lists.recipe_owns_lists(harness.service) is False
 
     child_policy = {"MaxParentalRating": 13}
     harness.jf.users[0]["Policy"] = dict(child_policy)
@@ -473,7 +480,7 @@ def test_legacy_stremio_path_applies_the_parental_filter_for_baseline_users(tmp_
             False,
         )
 
-    def ranked_candidates(candidates: list[dict], *, profile_summary: dict) -> list[dict]:
+    def ranked_candidates(candidates: list[dict], *, profile_summary: dict, **_kwargs) -> list[dict]:
         ranked: list[dict] = []
         for candidate in candidates:
             enriched = dict(candidate)
@@ -517,9 +524,16 @@ def test_legacy_stremio_path_applies_the_parental_filter_for_baseline_users(tmp_
     ]
 
 
-def test_legacy_suggestions_path_applies_the_parental_filter_for_baseline_users(tmp_path) -> None:
-    harness = Harness(tmp_path, recipe=False, suggestions_limit=5)
-    assert harness.settings.scoring_version == "baseline"
+@pytest.mark.parametrize("recipe", [False, True])
+def test_legacy_suggestions_path_applies_the_parental_filter_while_lists_are_written(
+    tmp_path, recipe
+) -> None:
+    harness = Harness(tmp_path, recipe=recipe, suggestions_limit=5)
+    assert harness.settings.scoring_version == ("v041_recipe" if recipe else "baseline")
+    if recipe:
+        # Recipe active but the first fill is incomplete (import not confirmed): the older
+        # writer still writes Suggested For You meanwhile.
+        assert v041_lists.recipe_owns_lists(harness.service) is False
     child_limit = {"MaxParentalRating": 13}
 
     # Library titles (today's suggestions are drawn from the library) with a Jellyfin rating.

@@ -99,7 +99,7 @@ scoring for requests.
   starts automatically at startup (or as soon as Jellyfin is saved in Settings) so the empty
   library is indexed within minutes rather than waiting for the next scheduled sync, and lists
   wait until it has titles. Without a TMDb key or watch history the recipe still builds starter
-  lists from the library data; a failed first sync retries quietly with backoff.
+  lists from the library data; a failed first sync retries quietly with backoff, and the play-history import starts right away when that first library sync starts or recovers. Lists written while the first fill is still finishing already hold to parental limits and unrated rules.
 * A first viewing-record import and the first TMDb facts fill run in the background; until
   facts and item details finish, scoring falls back to library data and existing suggestion
   lists are not emptied.
