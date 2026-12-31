@@ -247,13 +247,22 @@ it is skipped rather than counted as a title of its own.
 
 `List Reasons Enabled` (default off) adds a separate background pass that decorates the list
 rows after a refresh has already written and returned its Suggested For You and Stremio lists.
-For each shown title it asks the configured model for one short "because you liked..." line
-using only the score parts and facts passed in; the prompt includes this account's own watched
-titles and forbids household/family claims, other usernames and other people's viewing. Every
-named or quoted title is checked against that account's own local playback history. A missing,
-empty, failed, leaking or unverifiable answer leaves the existing code-made reason in place.
-The model limit is 4000 tokens with one logged retry at 8000 when the answer is empty. The
-pass updates only reasons (the SuggestedMedia `reasoning` column and Stremio payload
+For each shown title it asks the configured model for one short "Because you watched X: ..."
+line using only the score parts and facts passed in. Only eligible own-history titles are
+offered: movies watched for at least half their runtime and shows with at least two real
+episodes; for each shown title the few watched titles that drove its score (same franchise,
+shared people, TMDb related, theme match) come first, then the most watched and recent titles
+- never an alphabet cut. The model must lead with an offered watched title, stay at or under
+110 characters and never cite vote counts, ratings or numbered scores; "Popular in the
+household" is allowed only when there is no watched history, and an empty history may never
+claim watching or liking. Every quoted, based-on or unquoted library title in the line is
+checked (shown-title words and franchise words of the shown title are fine), neutral wording
+is enforced for shared/limited accounts (no kids/family claims, no other usernames, no other
+person's viewing), and a missing, empty, failed, leaking or unverifiable answer leaves the
+existing code-made reason in place — which itself names the watched title when it can ("Same
+franchise as X", "With `<person>` from Y", "Because you watched Z") instead of vote counts or
+ratings. The model limit is 4000 tokens with one logged retry at 8000 when the answer is empty.
+The pass updates only reasons (the SuggestedMedia `reasoning` column and Stremio payload
 `reason`) and never changes list order, membership or the refresh's timing.
 
 ## Why The Profiles Matter

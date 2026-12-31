@@ -3,14 +3,17 @@ import json
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core import v037_reasons
 from app.core.db import Base
-from app.core.models import PlaybackSession, StremioCatalogItem, SuggestedMedia
+from app.core.models import LibraryFact, LibraryMedia, PlaybackSession, StremioCatalogItem, SuggestedMedia
 from app.core.services import VanguarrService
 from app.core.settings import DB_MANAGED_SETTING_FIELDS, Settings
+from app.core.v041_scoring import title_key_for
+
+GOOD_REASON = "Because you watched Heat: it shares the same crime themes."
 
 
 class FakeReasonsLLM:
@@ -41,7 +44,7 @@ class FakeReasonsLLM:
             reasons.append(
                 {
                     "id": shown["id"],
-                    "reason": 'Because you liked "Heat"',
+                    "reason": GOOD_REASON,
                     "based_on_titles": ["Heat"],
                 }
             )
@@ -143,6 +146,7 @@ class Harness:
                         title="Heat",
                         started_at=datetime(2025, 12, 1, 20, 0, 0),
                         duration_seconds=6000,
+                        runtime_seconds=6000,
                     ),
                     PlaybackSession(
                         source="playback_reporting",
@@ -154,9 +158,65 @@ class Harness:
                         title="Bob Secret",
                         started_at=datetime(2025, 12, 1, 20, 0, 0),
                         duration_seconds=6000,
+                        runtime_seconds=6000,
                     ),
                 ]
             )
+            session.commit()
+
+    def add_library(self, item_id, title, media_type="movie", tmdb_id=None, facts=None, genres=None):
+        title_key = title_key_for(media_type=media_type, tmdb_id=tmdb_id, title=title)
+        with self.session_factory() as session:
+            session.add(
+                LibraryMedia(
+                    source_provider="jellyfin",
+                    media_server_id=item_id,
+                    media_type=media_type,
+                    title=title,
+                    sort_title=title.lower(),
+                    genres_json=json.dumps(genres or []),
+                    state="available",
+                    tmdb_id=tmdb_id,
+                )
+            )
+            if facts is not None:
+                session.add(
+                    LibraryFact(
+                        title_key=title_key,
+                        media_type=media_type,
+                        tmdb_id=tmdb_id,
+                        status="ok",
+                        facts_json=json.dumps(facts),
+                    )
+                )
+            session.commit()
+
+    def add_session(self, *, key, username="alex", kind="movie", title="", series_name="", item_id="", series_id="", started_at=None, duration=6000, runtime=6000):
+        with self.session_factory() as session:
+            session.add(
+                PlaybackSession(
+                    source="playback_reporting",
+                    source_key=key,
+                    username=username,
+                    item_id=item_id,
+                    series_id=series_id,
+                    item_type="Movie" if kind == "movie" else "Episode",
+                    kind=kind,
+                    title=title,
+                    series_name=series_name,
+                    started_at=started_at or datetime(2025, 12, 1, 20, 0, 0),
+                    duration_seconds=duration,
+                    runtime_seconds=runtime,
+                )
+            )
+            session.commit()
+
+    def clear_sessions(self, username=None) -> None:
+        with self.session_factory() as session:
+            query = delete(PlaybackSession)
+            if username is not None:
+                query = query.where(PlaybackSession.username == username)
+            session.execute(query)
             session.commit()
 
     def run(self):
@@ -171,6 +231,10 @@ class Harness:
             return list(session.scalars(select(StremioCatalogItem)))
 
 
+def _prompt(call):
+    return json.loads(call["messages"][1]["content"])
+
+
 def test_list_reasons_decorates_only_and_keeps_order_membership(tmp_path) -> None:
     harness = Harness(tmp_path)
     before = [(row.id, row.rank, row.media_type, row.title, row.score) for row in harness.suggested()]
@@ -183,15 +247,14 @@ def test_list_reasons_decorates_only_and_keeps_order_membership(tmp_path) -> Non
 
     after = harness.suggested()
     assert [(row.id, row.rank, row.media_type, row.title, row.score) for row in after] == before
-    assert all(row.reasoning == 'Because you liked "Heat"' for row in after)
+    assert all(row.reasoning == GOOD_REASON for row in after)
     stremio = harness.stremio()
     assert len(stremio) == 1
     payload = json.loads(stremio[0].payload_json)
-    assert payload["reason"] == 'Because you liked "Heat"'
-    # Payload identity/rank is untouched; only the reason field was added.
+    assert payload["reason"] == GOOD_REASON
     assert payload["title_key"] == "movie:2" and payload["scoring_version"] == "v041_recipe"
 
-    prompt = json.loads(call["messages"][1]["content"])
+    prompt = _prompt(call)
     assert prompt["watched_titles"] == ["Heat"]
     assert "bob" not in json.dumps(prompt).casefold()
     assert "Bob Secret" not in json.dumps(prompt)
@@ -210,7 +273,7 @@ def test_list_reasons_rejects_unwatched_quoted_or_leaking_reasons(tmp_path) -> N
                 "reasons": [
                     {
                         "id": shown["id"],
-                        "reason": 'Because you liked "Not Watched"',
+                        "reason": "Because you watched Not Watched: it is a crime film.",
                         "based_on_titles": ["Not Watched"],
                     }
                     for shown in payload["shown"]
@@ -222,13 +285,11 @@ def test_list_reasons_rejects_unwatched_quoted_or_leaking_reasons(tmp_path) -> N
     result = harness.run()
     assert result["status"] == "success"
     assert result["detail"]["decorated"] == 0
-    # Existing code-made reasons remain untouched on a failed check.
     assert {row.reasoning for row in harness.suggested()} == {
         "matches themes from your viewing",
         "recommended from titles you watched",
     }
 
-    # A quoted title outside own history is rejected even when based_on claims a watched title.
     def quoted_unwatched(messages):
         payload = json.loads(messages[1]["content"])
         return json.dumps(
@@ -236,7 +297,7 @@ def test_list_reasons_rejects_unwatched_quoted_or_leaking_reasons(tmp_path) -> N
                 "reasons": [
                     {
                         "id": shown["id"],
-                        "reason": 'Because you liked "Not Watched"',
+                        "reason": 'Because you watched Heat: like "Not Watched".',
                         "based_on_titles": ["Heat"],
                     }
                     for shown in payload["shown"]
@@ -251,8 +312,10 @@ def test_list_reasons_rejects_unwatched_quoted_or_leaking_reasons(tmp_path) -> N
         "recommended from titles you watched",
     }
 
-    # Household/family leakage and another user's name are rejected.
-    for leak in ("Your kids watched Heat", "Because bob watched Heat"):
+    for leak in (
+        "Because you watched Heat: your kids watched it.",
+        "Because you watched Heat: because bob watched it.",
+    ):
         def leaking(messages, text=leak):
             payload = json.loads(messages[1]["content"])
             return json.dumps(
@@ -279,7 +342,7 @@ def test_list_reasons_empty_answer_retries_at_double_limit_and_logs(tmp_path, ca
     assert result["status"] == "success"
     assert [call["max_tokens"] for call in harness.llm.calls] == [4000, 8000]
     assert "limit too small" in caplog.text
-    assert all(row.reasoning == 'Because you liked "Heat"' for row in harness.suggested())
+    assert all(row.reasoning == GOOD_REASON for row in harness.suggested())
 
 
 def test_list_reasons_off_or_model_down_keeps_code_reasons(tmp_path) -> None:
@@ -324,4 +387,264 @@ def test_list_reasons_code_fallback_when_reason_empty(tmp_path) -> None:
     harness.run()
     rows = {row.title: row for row in harness.suggested()}
     assert rows["Crime Show"].reasoning
-    assert "Available" in rows["Crime Show"].reasoning or "Recommended" in rows["Crime Show"].reasoning
+    assert "Available" in rows["Crime Show"].reasoning or "Because you watched" in rows["Crime Show"].reasoning
+
+
+def test_relevance_offers_drivers_and_most_watched_recent_not_alphabet(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.clear_sessions("alex")
+    harness.add_library(
+        "franchise-item", "A Franchise Hit", tmdb_id=11,
+        facts={"collection_id": 77, "collection_name": "Heat Collection", "genres": ["Thriller"], "keywords": ["heist"]},
+    )
+    harness.add_library(
+        "heat2-item", "Heat 2", tmdb_id=2,
+        facts={"collection_id": 77, "collection_name": "Heat Collection", "genres": ["Thriller"], "keywords": ["heist"]},
+    )
+    with harness.session_factory() as session:
+        row = session.scalar(select(SuggestedMedia).where(SuggestedMedia.title == "Heat 2"))
+        row.reasoning = "Same franchise as A Franchise Hit"
+        row.payload_json = json.dumps(
+            {
+                "title_key": "movie:2",
+                "recipe": {
+                    "reasons": ["Same franchise as A Franchise Hit"],
+                    "group_contributions": {"content": 1.0},
+                },
+            }
+        )
+        session.commit()
+    base = datetime(2024, 1, 1, 20, 0, 0)
+    harness.add_session(key="a-franchise", item_id="franchise-item", title="A Franchise Hit", started_at=base)
+    for pos in range(65):
+        harness.add_session(
+            key=f"zeta-{pos}",
+            item_id=f"zeta-{pos}",
+            title=f"Zeta Film {pos:02d}",
+            started_at=base + timedelta(days=pos + 1),
+        )
+    # Rewatched title older than the newest Zetas must still rank high by watch count.
+    harness.add_session(key="rewatch-1", item_id="rewatch", title="Zeta Rewatched", started_at=base)
+    harness.add_session(key="rewatch-2", item_id="rewatch", title="Zeta Rewatched", started_at=base + timedelta(days=1))
+    harness.add_session(key="rewatch-3", item_id="rewatch", title="Zeta Rewatched", started_at=base + timedelta(days=2))
+    harness.llm.answer_fn = lambda messages: json.dumps({"reasons": []})
+    harness.run()
+    prompt = _prompt(harness.llm.calls[0])
+    assert len(prompt["watched_titles"]) == 60
+    assert "A Franchise Hit" in prompt["watched_titles"]
+    assert "Zeta Rewatched" in prompt["watched_titles"]
+    assert "Zeta Film 64" in prompt["watched_titles"]
+    # Most-watched before a single watch, even if that single watch is newer.
+    assert prompt["watched_titles"].index("Zeta Rewatched") < prompt["watched_titles"].index("Zeta Film 64")
+    heat2 = next(shown for shown in prompt["shown"] if shown["id"] == "movie:2")
+    assert heat2["driving_watched_titles"][0] == "A Franchise Hit"
+    assert heat2["watched_titles"][0] == "A Franchise Hit"
+
+
+def test_hardly_watched_titles_are_not_offered_or_accepted(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_session(key="brief", item_id="brief", title="Brief Film", duration=600, runtime=6000)
+    harness.add_session(key="long", item_id="long", title="Long Film", duration=3000, runtime=6000)
+    harness.add_session(
+        key="one-ep", kind="episode", item_id="one-ep-1", series_id="one-show",
+        title="Ep 1", series_name="One Ep Show", duration=3000, runtime=3000,
+    )
+    harness.add_session(
+        key="two-ep-1", kind="episode", item_id="two-ep-1", series_id="two-show",
+        title="Ep 1", series_name="Two Ep Show", duration=3000, runtime=3000,
+    )
+    harness.add_session(
+        key="two-ep-2", kind="episode", item_id="two-ep-2", series_id="two-show",
+        title="Ep 2", series_name="Two Ep Show", duration=3000, runtime=3000,
+    )
+    harness.llm.answer_fn = lambda messages: json.dumps({"reasons": []})
+    harness.run()
+    prompt = _prompt(harness.llm.calls[0])
+    assert "Heat" in prompt["watched_titles"]
+    assert "Long Film" in prompt["watched_titles"]
+    assert "Two Ep Show" in prompt["watched_titles"]
+    assert "Brief Film" not in prompt["watched_titles"]
+    assert "One Ep Show" not in prompt["watched_titles"]
+
+    def names_brief(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "Because you watched Brief Film: crime themes.",
+                        "based_on_titles": ["Brief Film"],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = names_brief
+    result = harness.run()
+    assert result["detail"]["decorated"] == 0
+    assert {row.reasoning for row in harness.suggested()} == {
+        "matches themes from your viewing",
+        "recommended from titles you watched",
+    }
+
+
+def test_empty_history_never_claims_watching_or_liking(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.clear_sessions()
+
+    def claims_enjoy(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "Because you already enjoy great crime stories.",
+                        "based_on_titles": [],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = claims_enjoy
+    result = harness.run()
+    assert result["detail"]["decorated"] == 0
+    assert {row.reasoning for row in harness.suggested()} == {
+        "matches themes from your viewing",
+        "recommended from titles you watched",
+    }
+    prompt = _prompt(harness.llm.calls[0])
+    assert prompt["watched_titles"] == []
+    assert all(shown["watched_titles"] == [] for shown in prompt["shown"])
+    assert "NEVER claim" in harness.llm.calls[0]["messages"][0]["content"]
+
+    def neutral(messages):
+        payload = json.loads(messages[1]["content"])
+        return json.dumps(
+            {
+                "reasons": [
+                    {
+                        "id": shown["id"],
+                        "reason": "Popular in the household.",
+                        "based_on_titles": [],
+                    }
+                    for shown in payload["shown"]
+                ]
+            }
+        )
+
+    harness.llm.answer_fn = neutral
+    result = harness.run()
+    assert result["detail"]["decorated"] == 2
+    assert all(row.reasoning == "Popular in the household." for row in harness.suggested())
+
+
+def test_unquoted_library_titles_checked_but_shown_franchise_words_allowed(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library("secret-item", "Secret Library Film")
+    harness.add_library("dune-item", "Dune")
+    harness.add_library("dune2-item", "Dune Part Two")
+    with harness.session_factory() as session:
+        session.add(
+            SuggestedMedia(
+                jellyfin_user_id="alex-id",
+                username="alex",
+                rank=2,
+                media_type="movie",
+                title="Dune Part Two",
+                overview="Desert sequel.",
+                production_year=2024,
+                score=1.0,
+                reasoning="Because you watched Heat",
+                payload_json=json.dumps(
+                    {
+                        "title_key": "movie:77",
+                        "recipe": {"reasons": ["Because you watched Heat"], "group_contributions": {"related": 1.0}},
+                    }
+                ),
+            )
+        )
+        session.commit()
+
+    def mixed(messages):
+        payload = json.loads(messages[1]["content"])
+        out = []
+        for shown in payload["shown"]:
+            if shown["title"] == "Dune Part Two":
+                reason = "Because you watched Heat: Dune Part Two continues Dune."
+            else:
+                reason = "Because you watched Heat: it resembles Secret Library Film."
+            out.append({"id": shown["id"], "reason": reason, "based_on_titles": ["Heat"]})
+        return json.dumps({"reasons": out})
+
+    harness.llm.answer_fn = mixed
+    result = harness.run()
+    rows = {row.title: row for row in harness.suggested()}
+    assert rows["Dune Part Two"].reasoning == "Because you watched Heat: Dune Part Two continues Dune."
+    assert rows["Heat 2"].reasoning == "matches themes from your viewing"
+    assert rows["Crime Show"].reasoning == "recommended from titles you watched"
+    assert result["detail"]["decorated"] == 1
+
+
+def test_style_lead_length_no_ratings_and_household_rules(tmp_path) -> None:
+    validate = v037_reasons.validate_reason
+    history = ["Heat"]
+    shown = "Heat 2"
+    library = ["Secret Library Film", "Dune", "Dune Part Two"]
+    assert validate(
+        {"reason": "Because you watched Heat: same crime themes.", "based_on_titles": ["Heat"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    ) == ("Because you watched Heat: same crime themes.", ["Heat"])
+    # 110 characters maximum.
+    too_long = "Because you watched Heat: " + ("x" * 110)
+    assert len(too_long) > 110
+    assert validate(
+        {"reason": too_long, "based_on_titles": ["Heat"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    ) is None
+    # Never vote counts or ratings.
+    for bad in (
+        "Because you watched Heat: rated 8.4 with 11,350 votes.",
+        "Because you watched Heat: an 8.4/10 crime film.",
+    ):
+        assert validate(
+            {"reason": bad, "based_on_titles": ["Heat"]},
+            history_titles=history, library_titles=library, shown_title=shown,
+        ) is None
+    # Must lead with the watched title.
+    assert validate(
+        {"reason": "You will like it because you watched Heat.", "based_on_titles": ["Heat"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    ) is None
+    # Household boilerplate not allowed when a watched title is available.
+    for bad in ("Popular in the household.", "Because you watched Heat: popular in the household."):
+        assert validate(
+            {"reason": bad, "based_on_titles": ["Heat"]},
+            history_titles=history, library_titles=library, shown_title=shown,
+        ) is None
+    # Unquoted library title not offered/shown/franchise word rejects; franchise word of shown is fine.
+    assert validate(
+        {"reason": "Because you watched Heat: Secret Library Film is similar.", "based_on_titles": ["Heat"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    ) is None
+    assert validate(
+        {"reason": "Because you watched Heat: Dune Part Two continues Dune.", "based_on_titles": ["Heat"]},
+        history_titles=history, library_titles=library, shown_title="Dune Part Two",
+    ) is not None
+    # Empty history may not claim watching or liking.
+    for bad in (
+        "Because you already enjoy crime stories.",
+        "You liked Heat.",
+        "Because you watched Heat: crime themes.",
+    ):
+        assert validate(
+            {"reason": bad, "based_on_titles": []},
+            history_titles=[], library_titles=library, shown_title=shown,
+        ) is None
+    assert validate(
+        {"reason": "Popular in the household.", "based_on_titles": []},
+        history_titles=[], library_titles=library, shown_title=shown,
+    ) is not None

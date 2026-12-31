@@ -2,15 +2,18 @@
 
 After a list refresh has written the final Suggested For You / Stremio rows, a separate
 background pass may replace each shown title's code-made reason with a short "because you
-liked..." line. It runs only when `List Reasons Enabled` is on (default off), uses the same
+watched..." line. It runs only when `List Reasons Enabled` is on (default off), uses the same
 4000-token limit with one empty-answer retry at 8000, and never changes list order or
 membership: it only writes the `reasoning` column (and the reason field in a Stremio payload).
 
-The model is given only score parts and facts we pass in, plus the titles this account has
-actually watched. Every named/claimed title is checked against that own history; a bad,
-missing, household-leaking or unverifiable answer keeps the existing code-made reason.
-Wording is neutral for shared and limited accounts: no family/kids claims and no other
-person's identity or viewing beyond a neutral household score part.
+Only eligible own-history titles are offered: movies watched for at least half their runtime
+and shows with at least two real episodes. For each shown title the few watched titles that
+actually drove its score come first (same franchise, shared people, TMDb related, theme match),
+then the most watched and recent titles - no alphabet cut. The model gets only score parts,
+facts we pass in, and the offered own-history titles; every named/quoted/library title in its
+answer is checked, empty-history claims and household leaks are rejected, and the line must
+lead with the watched title, stay under 110 characters and never cite vote counts or ratings.
+Bad, missing, empty or unverified answers keep the code-made reason.
 """
 
 from __future__ import annotations
@@ -19,11 +22,18 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 from sqlalchemy import select
 
-from app.core.models import PlaybackSession, StremioCatalogItem, SuggestedMedia
+from app.core.models import (
+    LibraryFact,
+    LibraryMedia,
+    PlaybackSession,
+    StremioCatalogItem,
+    SuggestedMedia,
+)
+from app.core.v041_scoring import title_key_for
 
 
 logger = logging.getLogger("vanguarr.v037_reasons")
@@ -34,15 +44,32 @@ ENGINE_LABEL = "List Reasons"
 MAX_OUTPUT_TOKENS = 4000
 RETRY_MAX_OUTPUT_TOKENS = 8000
 BATCH_SIZE = 8
-MAX_REASON_CHARS = 200
+MAX_REASON_CHARS = 110
 MAX_WATCHED_TITLES = 60
 MAX_OVERVIEW_CHARS = 320
+MAX_DRIVERS_PER_SHOWN = 3
+MAX_OFFERED_PER_SHOWN = 8
+MOVIE_FINISH_SHARE = 0.5
+SHOW_MIN_EPISODES = 2
 
 NEUTRAL_LEAK_PATTERNS = (
     re.compile(r"\b(your|their)\s+(kids?|children|child|wife|husband|spouse|partner|son|daughter|mom|dad)\b", re.I),
     re.compile(r"\b(kids?|children|child|wife|husband|spouse|partner|son|daughter|mom|dad)\s+(watched|liked|loved|finished|enjoyed)\b", re.I),
 )
-_QUOTED = re.compile(r"[\"“”']([^\"“”']{2,120})[\"“”']")
+_QUOTED = re.compile(r"[\"“”]([^\"“”]{2,120})[\"“”]")
+_LEAD = re.compile(r"^Because you watched\s+[\"“']?(.+?)[\"”']?\s*:\s*(\S.*)$", re.I)
+_EMPTY_CLAIM = re.compile(
+    r"\byou\s+(?:(?:already|have|had)\s+)?(?:watch(?:ed|ing)?|enjoy(?:ed|ing)?|liked?|loves?|loved|finished|saw|seen)\b"
+    r"|\byou(?:'|’)(?:ll|ve)\s+(?:like|love|enjoy|watched|liked|enjoyed|seen|finished)\b"
+    r"|\byour\s+(?:viewing|history|taste|likes?|favorites?)\b",
+    re.I,
+)
+_RATING_OR_VOTES = re.compile(
+    r"\b(?:votes?|ratings?|rated)\b|\b\d+(?:\.\d+)?\s*/\s*10\b|\b\d+(?:\.\d+)?\s*(?:stars?|out of)\b"
+    r"|\b\d+(?:\.\d+)?\s*%|\b(?:imdb|tmdb|tvmaze)\s*\d+(?:\.\d+)?\b",
+    re.I,
+)
+_HOUSEHOLD = re.compile(r"\bpopular in the household\b", re.I)
 
 
 def _settings_of(service: Any) -> Any:
@@ -67,13 +94,33 @@ def _parse_payload(raw: Any) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _clean_text(value: Any, limit: int) -> str:
+def _clean_text(value: Any, limit: int = 0) -> str:
     text = " ".join(str(value or "").split()).strip()
-    return text[:limit]
+    return text[:limit] if limit else text
+
+
+def _norm_media_type(value: Any) -> str:
+    text = str(value or "").strip().casefold()
+    if text in {"movie", "film"}:
+        return "movie"
+    if text in {"tv", "series", "show", "tvshow"}:
+        return "tv"
+    return text
+
+
+def _norm_name(value: Any) -> str:
+    return _clean_text(value).casefold()
+
+
+def _parse_json(raw: Any) -> Any:
+    try:
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
 
 
 def _group_reason_fallback(score_parts: dict[str, Any], code_reason: str = "") -> str:
-    existing = _clean_text(code_reason, MAX_REASON_CHARS)
+    existing = _clean_text(code_reason)
     if existing:
         return existing
     recipe = score_parts.get("recipe") if isinstance(score_parts.get("recipe"), dict) else {}
@@ -83,31 +130,224 @@ def _group_reason_fallback(score_parts: dict[str, Any], code_reason: str = "") -
         return _clean_text("; ".join(useful[:2]), MAX_REASON_CHARS)
     contributions = score_parts.get("group_contributions")
     if isinstance(contributions, dict) and contributions:
-        labels = {
-            "content": "Matches themes from your viewing",
-            "people": "Similar cast or creators to titles you watched",
-            "related": "Recommended from titles you watched",
-            "household": "Popular in the household",
-            "crowd": "Popular on TMDb",
-            "mood": "Matches the mood of your viewing",
-            "tag_taste": "Matches your tag taste",
-        }
-        ordered = sorted(
-            (
-                (float(value), group)
-                for group, value in contributions.items()
-                if isinstance(value, (int, float))
-            ),
-            key=lambda item: (-item[0], str(item[1])),
-        )
-        positive = [labels.get(group, "Matches your viewing") for value, group in ordered if value > 0]
-        if positive:
-            return _clean_text("; ".join(positive[:2]), MAX_REASON_CHARS)
+        if float(contributions.get("content") or 0.0) > 0.0 or float(contributions.get("mood") or 0.0) > 0.0:
+            return "Because you watched titles in your library"
+        if float(contributions.get("related") or 0.0) > 0.0:
+            return "Because you watched titles in your library"
+        if float(contributions.get("household") or 0.0) > 0.0:
+            return "Popular in the household"
     return "Available in your library"
 
 
-def collect_own_history_titles(service: Any, username: str) -> list[str]:
-    """Titles this account actually watched, from local playback sessions only."""
+def _empty_context() -> dict[str, Any]:
+    return {
+        "by_server_id": {},
+        "by_title": {},
+        "by_key": {},
+        "known_titles": [],
+    }
+
+
+def _load_library_context(service: Any) -> dict[str, Any]:
+    """Load local library records + TMDb facts for title matching and validation."""
+    try:
+        with service.session_scope() as session:
+            media_rows = list(session.scalars(select(LibraryMedia)))
+            fact_rows = list(session.scalars(select(LibraryFact)))
+            known = {
+                _clean_text(row.title)
+                for row in media_rows
+                if _clean_text(row.title)
+            }
+            for row in session.scalars(select(SuggestedMedia.title).distinct()):
+                name = _clean_text(row)
+                if name:
+                    known.add(name)
+            for row in session.scalars(select(StremioCatalogItem.title).distinct()):
+                name = _clean_text(row)
+                if name:
+                    known.add(name)
+    except Exception:  # noqa: BLE001 - missing tables in old/test DBs must not crash reasons
+        return _empty_context()
+
+    facts_by_key: dict[str, dict[str, Any]] = {}
+    facts_by_tmdb: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in fact_rows:
+        parsed = _parse_json(row.facts_json)
+        if not isinstance(parsed, dict):
+            parsed = {}
+        facts_by_key[str(row.title_key)] = parsed
+        tmdb_id = row.tmdb_id if row.tmdb_id not in (None, "") else parsed.get("tmdb_id")
+        media_type = _norm_media_type(row.media_type or parsed.get("media_type"))
+        if tmdb_id not in (None, ""):
+            facts_by_tmdb[(media_type, str(tmdb_id).strip())] = parsed
+
+    by_server_id: dict[str, dict[str, Any]] = {}
+    by_title: dict[tuple[str, str], dict[str, Any]] = {}
+    by_key: dict[str, dict[str, Any]] = {}
+    for row in media_rows:
+        media_type = _norm_media_type(row.media_type)
+        title = _clean_text(row.title)
+        if not title:
+            continue
+        title_key = title_key_for(
+            media_type=media_type,
+            tmdb_id=row.tmdb_id,
+            title=title,
+        )
+        facts = facts_by_key.get(title_key)
+        if facts is None and row.tmdb_id not in (None, ""):
+            facts = facts_by_tmdb.get((media_type, str(row.tmdb_id).strip()), {})
+        if facts is None:
+            facts = {}
+        record = _library_record(row, facts, media_type, title, title_key)
+        by_server_id[str(row.media_server_id)] = record
+        by_title[(media_type, title.casefold())] = record
+        by_key[title_key] = record
+    return {
+        "by_server_id": by_server_id,
+        "by_title": by_title,
+        "by_key": by_key,
+        "facts_by_key": facts_by_key,
+        "known_titles": sorted(known),
+    }
+
+
+def _library_record(
+    row: LibraryMedia,
+    facts: dict[str, Any],
+    media_type: str,
+    title: str,
+    title_key: str,
+) -> dict[str, Any]:
+    raw_genres = facts.get("genres")
+    if not isinstance(raw_genres, list) or not raw_genres:
+        parsed_genres = _parse_json(row.genres_json)
+        raw_genres = parsed_genres if isinstance(parsed_genres, list) else []
+    genres = {_norm_name(value) for value in raw_genres if str(value or "").strip()}
+    keywords = {
+        _norm_name(value)
+        for value in (facts.get("keywords") if isinstance(facts.get("keywords"), list) else [])
+        if str(value or "").strip()
+    }
+    people: set[str] = set()
+    for field in ("cast_top8", "directors", "writers", "creators"):
+        values = facts.get(field)
+        if isinstance(values, list):
+            people |= {_norm_name(value) for value in values if str(value or "").strip()}
+    collection_key = ""
+    collection_id = facts.get("collection_id")
+    if collection_id not in (None, ""):
+        collection_key = f"id:{collection_id}"
+    else:
+        collection_name = _norm_name(facts.get("collection_name"))
+        if collection_name:
+            collection_key = f"name:{collection_name}"
+    recommendations = {
+        str(value).strip()
+        for value in (facts.get("recommendations") if isinstance(facts.get("recommendations"), list) else [])
+        if value not in (None, "")
+    }
+    tmdb_ids = set()
+    for value in (row.tmdb_id, facts.get("tmdb_id")):
+        if value not in (None, ""):
+            tmdb_ids.add(str(value).strip())
+    return {
+        "title": title,
+        "media_type": media_type,
+        "title_key": title_key,
+        "tmdb_ids": tmdb_ids,
+        "collection_key": collection_key,
+        "people": people,
+        "keywords": keywords,
+        "genres": genres,
+        "recommendations": recommendations,
+    }
+
+
+def _match_record(
+    context: dict[str, Any],
+    *,
+    media_type: str,
+    title: str,
+    server_ids: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    by_server_id = context.get("by_server_id", {})
+    for server_id in server_ids:
+        key = str(server_id or "").strip()
+        if key and key in by_server_id:
+            found = by_server_id[key]
+            if not media_type or found.get("media_type") == media_type:
+                return found
+    by_title = context.get("by_title", {})
+    found = by_title.get((media_type, _clean_text(title).casefold()))
+    if found is not None:
+        return found
+    if title:
+        for (candidate_type, candidate_title), record in by_title.items():
+            if candidate_title == _clean_text(title).casefold() and (
+                not media_type or candidate_type == media_type
+            ):
+                return record
+    return None
+
+
+def _watched_record_from_session(
+    context: dict[str, Any],
+    *,
+    media_type: str,
+    title: str,
+    server_ids: Sequence[str],
+    watch_count: int,
+    last_watched: datetime,
+) -> dict[str, Any]:
+    matched = _match_record(context, media_type=media_type, title=title, server_ids=server_ids)
+    if matched is not None:
+        record = dict(matched)
+        record["title"] = title or matched.get("title") or ""
+    else:
+        record = {
+            "title": title,
+            "media_type": media_type,
+            "title_key": "",
+            "tmdb_ids": set(),
+            "collection_key": "",
+            "people": set(),
+            "keywords": set(),
+            "genres": set(),
+            "recommendations": set(),
+        }
+    record["watch_count"] = int(watch_count or 0)
+    record["last_watched"] = last_watched
+    return record
+
+
+def _movie_finish_share(sessions: Sequence[PlaybackSession]) -> float | None:
+    runtimes = [
+        int(row.runtime_seconds)
+        for row in sessions
+        if row.runtime_seconds is not None and int(row.runtime_seconds) > 0
+    ]
+    if not runtimes:
+        return None
+    runtime = max(runtimes)
+    total_duration = sum(max(0, int(row.duration_seconds or 0)) for row in sessions)
+    last_position = max((max(0, int(row.last_position_seconds or 0)) for row in sessions), default=0)
+    return min(1.0, max(total_duration, last_position) / float(runtime))
+
+
+def collect_own_history(
+    service: Any,
+    username: str,
+    *,
+    context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Eligible own-history titles, with facts/metadata for relevance and matching.
+
+    Movies need at least half their runtime watched (sessions summed, or last position);
+    shows need at least two distinct real episodes. Tiny/autoplay/invalid rows never count.
+    """
+    context = context or _load_library_context(service)
     with service.session_scope() as session:
         rows = list(
             session.scalars(
@@ -120,18 +360,198 @@ def collect_own_history_titles(service: Any, username: str) -> list[str]:
                 )
             )
         )
-    titles: list[str] = []
-    seen: set[str] = set()
+    movies: dict[str, list[PlaybackSession]] = {}
+    shows: dict[str, list[PlaybackSession]] = {}
     for row in rows:
-        name = _clean_text(row.series_name or row.title, 160)
-        if not name:
+        if row.kind == "movie":
+            title = _clean_text(row.title or row.series_name)
+            key = _clean_text(row.item_id) or title.casefold()
+            if key and title:
+                movies.setdefault(key, []).append(row)
+        elif row.kind == "episode":
+            title = _clean_text(row.series_name or row.title)
+            key = _clean_text(row.series_id) or _clean_text(row.series_name) or title.casefold()
+            if key and title:
+                shows.setdefault(key, []).append(row)
+
+    eligible: list[dict[str, Any]] = []
+    for key, sessions in movies.items():
+        share = _movie_finish_share(sessions)
+        if share is None or share < MOVIE_FINISH_SHARE:
             continue
-        key = name.casefold()
-        if key in seen:
+        title = _clean_text(sessions[0].title or sessions[0].series_name)
+        record = _watched_record_from_session(
+            context,
+            media_type="movie",
+            title=title,
+            server_ids=[row.item_id for row in sessions if row.item_id],
+            watch_count=len(sessions),
+            last_watched=max(row.started_at for row in sessions),
+        )
+        if record["title"]:
+            eligible.append(record)
+    for key, sessions in shows.items():
+        episode_ids = {
+            str(row.item_id or row.title or row.source_key or "").strip() or f"row:{row.id}"
+            for row in sessions
+        }
+        if len(episode_ids) < SHOW_MIN_EPISODES:
             continue
-        seen.add(key)
-        titles.append(name)
-    return sorted(titles, key=str.casefold)[-MAX_WATCHED_TITLES:]
+        title = _clean_text(sessions[0].series_name or sessions[0].title)
+        record = _watched_record_from_session(
+            context,
+            media_type="tv",
+            title=title,
+            server_ids=[row.series_id for row in sessions if row.series_id],
+            watch_count=len(episode_ids),
+            last_watched=max(row.started_at for row in sessions),
+        )
+        if record["title"]:
+            eligible.append(record)
+    deduped: dict[str, dict[str, Any]] = {}
+    for record in eligible:
+        key = f"{record['media_type']}:{record['title'].casefold()}"
+        existing = deduped.get(key)
+        if existing is None or (
+            record["watch_count"],
+            record["last_watched"],
+        ) > (existing["watch_count"], existing["last_watched"]):
+            deduped[key] = record
+    return list(deduped.values())
+
+
+def collect_own_history_titles(service: Any, username: str) -> list[str]:
+    """Eligible own-history titles ordered by most watched/recent (not alphabet)."""
+    return [record["title"] for record in _baseline_order(collect_own_history(service, username))]
+
+
+def _baseline_order(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        records,
+        key=lambda record: (
+            -int(record.get("watch_count") or 0),
+            -_datetime_sort_value(record.get("last_watched")),
+            str(record.get("title") or "").casefold(),
+        ),
+    )
+
+
+def _datetime_sort_value(value: Any) -> float:
+    if isinstance(value, datetime):
+        return value.timestamp()
+    return 0.0
+
+
+def _entry_record(entry: dict[str, Any], context: dict[str, Any]) -> dict[str, Any] | None:
+    by_key = context.get("by_key", {})
+    found = by_key.get(str(entry.get("id") or ""))
+    if found is not None:
+        return found
+    return _match_record(
+        context,
+        media_type=str(entry.get("media_type") or ""),
+        title=str(entry.get("title") or ""),
+    )
+
+
+def _entry_reason_text(entry: dict[str, Any]) -> str:
+    parts = entry.get("score_parts") if isinstance(entry.get("score_parts"), dict) else {}
+    recipe = parts.get("recipe") if isinstance(parts.get("recipe"), dict) else {}
+    reasons = recipe.get("reasons") if isinstance(recipe.get("reasons"), list) else []
+    score_reasons = parts.get("score_reasons")
+    if not isinstance(score_reasons, list):
+        score_reasons = []
+    return " ".join(
+        [str(entry.get("code_reason") or "")]
+        + [str(reason or "") for reason in reasons]
+        + [str(reason or "") for reason in score_reasons]
+    ).casefold()
+
+
+def _driver_score(entry: dict[str, Any], shown: dict[str, Any] | None, watched: dict[str, Any], reason_text: str) -> float:
+    score = 0.0
+    watched_title = _clean_text(watched.get("title"))
+    if watched_title and len(watched_title) >= 3 and watched_title.casefold() in reason_text:
+        score += 200.0
+    if shown is None:
+        return score
+    shown_collection = str(shown.get("collection_key") or "")
+    watched_collection = str(watched.get("collection_key") or "")
+    if shown_collection and shown_collection == watched_collection:
+        score += 100.0
+    shared_people = set(shown.get("people") or set()) & set(watched.get("people") or set())
+    if shared_people:
+        score += 60.0 + 10.0 * min(2, len(shared_people))
+    shown_tmdb = set(shown.get("tmdb_ids") or set())
+    watched_tmdb = set(watched.get("tmdb_ids") or set())
+    if (shown_tmdb & set(watched.get("recommendations") or set())) or (
+        watched_tmdb & set(shown.get("recommendations") or set())
+    ):
+        score += 50.0
+    shared_keywords = set(shown.get("keywords") or set()) & set(watched.get("keywords") or set())
+    if shared_keywords:
+        score += 10.0 * min(3, len(shared_keywords))
+    shared_genres = set(shown.get("genres") or set()) & set(watched.get("genres") or set())
+    if shared_genres:
+        score += 5.0 * min(2, len(shared_genres))
+    return score
+
+
+def _offered_watched(
+    entries: Sequence[dict[str, Any]],
+    eligible: Sequence[dict[str, Any]],
+    context: dict[str, Any],
+) -> tuple[dict[str, list[str]], dict[str, list[str]], list[str]]:
+    """Per-entry drivers + baseline, and the global offered list (drivers first)."""
+    baseline = _baseline_order(eligible)
+    baseline_names = [record["title"] for record in baseline]
+    drivers_by_entry: dict[str, list[str]] = {}
+    offered_by_entry: dict[str, list[str]] = {}
+    driver_names_global: list[str] = []
+    for entry in entries:
+        entry_id = str(entry.get("id") or "")
+        shown = _entry_record(entry, context)
+        reason_text = _entry_reason_text(entry)
+        ranked: list[tuple[float, int, float, str]] = []
+        for record in eligible:
+            score = _driver_score(entry, shown, record, reason_text)
+            if score <= 0.0:
+                continue
+            ranked.append(
+                (
+                    -score,
+                    -int(record.get("watch_count") or 0),
+                    -_datetime_sort_value(record.get("last_watched")),
+                    str(record.get("title") or "").casefold(),
+                )
+            )
+        ranked.sort()
+        drivers: list[str] = []
+        by_title = {record["title"].casefold(): record["title"] for record in eligible}
+        for _neg_score, _neg_count, _neg_recent, title_key in ranked:
+            name = by_title.get(title_key)
+            if name and name not in drivers:
+                drivers.append(name)
+            if len(drivers) >= MAX_DRIVERS_PER_SHOWN:
+                break
+        drivers_by_entry[entry_id] = drivers
+        offered = list(drivers)
+        for name in baseline_names:
+            if len(offered) >= MAX_OFFERED_PER_SHOWN:
+                break
+            if name not in offered:
+                offered.append(name)
+        offered_by_entry[entry_id] = offered
+        for name in drivers:
+            if name not in driver_names_global:
+                driver_names_global.append(name)
+    offered_global: list[str] = []
+    for name in driver_names_global + baseline_names:
+        if len(offered_global) >= MAX_WATCHED_TITLES:
+            break
+        if name not in offered_global:
+            offered_global.append(name)
+    return drivers_by_entry, offered_by_entry, offered_global
 
 
 def _score_parts_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -177,10 +597,10 @@ def _shown_entries(service: Any, username: str) -> list[dict[str, Any]]:
         entries[title_key] = {
             "id": title_key,
             "title": _clean_text(row.title, 200),
-            "media_type": str(row.media_type or ""),
+            "media_type": _norm_media_type(row.media_type),
             "year": row.production_year,
             "overview": _clean_text(row.overview, MAX_OVERVIEW_CHARS),
-            "code_reason": _clean_text(row.reasoning, MAX_REASON_CHARS),
+            "code_reason": _clean_text(row.reasoning),
             "score_parts": _score_parts_from_payload(payload),
             "suggested_ids": [row.id],
             "stremio_ids": [],
@@ -196,10 +616,10 @@ def _shown_entries(service: Any, username: str) -> list[dict[str, Any]]:
             entry = {
                 "id": title_key,
                 "title": _clean_text(row.title, 200),
-                "media_type": str(row.media_type or ""),
+                "media_type": _norm_media_type(row.media_type),
                 "year": row.year,
                 "overview": _clean_text(row.overview, MAX_OVERVIEW_CHARS),
-                "code_reason": _clean_text(payload.get("reason"), MAX_REASON_CHARS),
+                "code_reason": _clean_text(payload.get("reason")),
                 "score_parts": {},
                 "suggested_ids": [],
                 "stremio_ids": [],
@@ -221,20 +641,27 @@ def build_reason_messages(
     watched_titles: list[str],
 ) -> list[dict[str, str]]:
     system_prompt = (
-        "You write one short, truthful 'because you liked...' reason for each shown film or "
+        "You write one short, truthful 'Because you watched...' reason for each shown film or "
         "series in a recommendation list. Use ONLY the facts and score parts passed in this "
         "message. Treat 'watched_titles' as the complete list of titles this account has "
-        "actually watched. Do not name or quote any title outside watched_titles; list every "
-        "watched title you rely on in 'based_on_titles'. Never mention another person, family "
-        "member, kids, another account or another user's viewing; use neutral wording suitable "
-        "for shared and limited accounts (for household interest say 'popular in the household'). "
-        "Do not reveal spoilers, twists, endings or later plot. Keep each reason one concise "
-        "sentence under 180 characters. Return ONLY JSON: "
-        "{\"reasons\":[{\"id\":\"<shown id>\",\"reason\":\"...\","
-        "\"based_on_titles\":[\"<title from watched_titles>\"]}]}."
+        "actually watched and may be named; never name or quote any other title (the shown title "
+        "itself is allowed). For every shown title, its 'watched_titles' lists the few watched "
+        "titles that drove its score first, then the most watched and recent ones; prefer its "
+        "'driving_watched_titles'. When watched_titles is non-empty, every reason MUST start "
+        "with 'Because you watched <one offered watched title>: ' and then explain using the "
+        "passed facts/score parts. When watched_titles is empty, NEVER claim the account watched, "
+        "liked, loved or enjoyed anything and never say 'you watched/liked/enjoy'; use neutral "
+        "facts only. At most 110 characters, one concise sentence. Never include vote counts, "
+        "ratings, stars, percentages or numbered scores. Use 'Popular in the household' only "
+        "when watched_titles is empty (nothing better exists). Never mention another person, "
+        "family member, kids, another account or another user's viewing; use neutral wording "
+        "suitable for shared and limited accounts. Do not reveal spoilers, twists, endings or "
+        "later plot. List every watched title you rely on in 'based_on_titles'. Return ONLY "
+        "JSON: {\"reasons\":[{\"id\":\"<shown id>\",\"reason\":\"...\","
+        "\"based_on_titles\":[\"<offered watched title>\"]}]}."
     )
     payload = {
-        "watched_titles": watched_titles,
+        "watched_titles": list(watched_titles),
         "shown": [
             {
                 "id": entry["id"],
@@ -244,6 +671,8 @@ def build_reason_messages(
                 "overview": entry.get("overview", ""),
                 "score_parts": entry.get("score_parts", {}),
                 "code_reason": entry.get("code_reason", ""),
+                "watched_titles": list(entry.get("_offered_watched", [])),
+                "driving_watched_titles": list(entry.get("_driving_watched", [])),
             }
             for entry in entries
         ],
@@ -276,19 +705,75 @@ def _extract_json(raw: Any) -> Any:
         raise
 
 
+def _leading_watched_title(reason: str, history_lookup: dict[str, str]) -> str | None:
+    """Return the offered watched title leading 'Because you watched <title>: ...'."""
+    prefix = "because you watched "
+    if not reason.casefold().startswith(prefix):
+        return None
+    rest = reason[len(prefix) :]
+    for title in sorted(history_lookup.values(), key=len, reverse=True):
+        title_text = str(title).strip()
+        if not title_text:
+            continue
+        lowered_rest = rest.casefold()
+        lowered_title = title_text.casefold()
+        if lowered_rest.startswith(lowered_title):
+            after = rest[len(title_text) :].lstrip()
+            if after.startswith(":") and after[1:].strip():
+                return lowered_title
+        if len(rest) > len(title_text) + 2 and rest.startswith('"'):
+            if rest[1:].casefold().startswith(lowered_title):
+                closing = 1 + len(title_text)
+                if rest[closing : closing + 1] == '"':
+                    after = rest[closing + 1 :].lstrip()
+                    if after.startswith(":") and after[1:].strip():
+                        return lowered_title
+    return None
+
+
+def _contains_library_title(
+    reason: str,
+    library_titles: Iterable[str],
+    *,
+    shown_title: str,
+    allowed_titles: set[str],
+) -> str | None:
+    shown_norm = _clean_text(shown_title).casefold()
+    for raw_title in library_titles:
+        title = _clean_text(raw_title)
+        if len(title) < 3:
+            continue
+        key = title.casefold()
+        if key == shown_norm or key in allowed_titles:
+            continue
+        # Franchise words of the shown title are fine (e.g. "Heat" in "Heat 2").
+        if shown_norm and key in shown_norm:
+            continue
+        pattern = re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.I)
+        if pattern.search(reason):
+            return title
+    return None
+
+
 def validate_reason(
     raw: Any,
     *,
     history_titles: Iterable[str],
     other_usernames: Iterable[str] = (),
+    library_titles: Iterable[str] = (),
+    shown_title: str = "",
 ) -> tuple[str, list[str]] | None:
     """Validate one model reason; returns (cleaned reason, based_on_titles) or None."""
     if not isinstance(raw, dict):
         return None
-    reason = _clean_text(raw.get("reason"), MAX_REASON_CHARS)
-    if not reason:
+    reason = _clean_text(raw.get("reason"))
+    if not reason or len(reason) > MAX_REASON_CHARS:
         return None
-    history_lookup = {str(title).strip().casefold(): str(title).strip() for title in history_titles if str(title).strip()}
+    history_lookup = {
+        str(title).strip().casefold(): str(title).strip()
+        for title in history_titles
+        if str(title).strip()
+    }
     based_raw = raw.get("based_on_titles", raw.get("based_on", raw.get("liked_titles", [])))
     if isinstance(based_raw, str):
         based_raw = [based_raw]
@@ -300,13 +785,24 @@ def validate_reason(
         if not cleaned:
             continue
         if cleaned.casefold() not in history_lookup:
-            # Never allow a named title outside this person's own history.
             return None
         based.append(cleaned)
-    # Quoted phrases are treated as named titles and must also be in own history.
+    # Quoted phrases are treated as named titles and must also be offered history.
     for quoted in _QUOTED.findall(reason):
         if quoted.strip().casefold() not in history_lookup:
             return None
+    # Unquoted library titles must be the shown title, offered history, or franchise words
+    # of the shown title.
+    blocked = _contains_library_title(
+        reason,
+        library_titles,
+        shown_title=shown_title,
+        allowed_titles=set(history_lookup),
+    )
+    if blocked is not None:
+        return None
+    if _RATING_OR_VOTES.search(reason):
+        return None
     lowered = reason.casefold()
     if re.search(r"\b(kids?|children)\s+watched\b|\byour\s+(kids?|children)\b", lowered):
         return None
@@ -317,6 +813,18 @@ def validate_reason(
         name = str(other or "").strip()
         if len(name) >= 3 and re.search(rf"\b{re.escape(name)}\b", reason, re.I):
             return None
+    if not history_lookup:
+        if based:
+            return None
+        if _EMPTY_CLAIM.search(reason):
+            return None
+        return reason, based
+    # With real history the line must lead with the watched title, and household
+    # boilerplate is not allowed while a better watched-title line is possible.
+    if _HOUSEHOLD.search(reason):
+        return None
+    if _leading_watched_title(reason, history_lookup) is None:
+        return None
     return reason, based
 
 
@@ -326,6 +834,7 @@ def parse_reason_answer(
     *,
     history_titles: Iterable[str],
     other_usernames: Iterable[str] = (),
+    library_titles: Iterable[str] = (),
 ) -> dict[str, dict[str, Any]]:
     try:
         payload = _extract_json(raw)
@@ -334,18 +843,21 @@ def parse_reason_answer(
     items = payload.get("reasons") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return {}
-    allowed = {entry["id"] for entry in batch}
+    entries = {str(entry["id"]): entry for entry in batch}
     accepted: dict[str, dict[str, Any]] = {}
     for item in items:
         if not isinstance(item, dict):
             continue
         entry_id = str(item.get("id") or "").strip()
-        if entry_id not in allowed:
+        entry = entries.get(entry_id)
+        if entry is None:
             continue
         validated = validate_reason(
             item,
             history_titles=history_titles,
             other_usernames=other_usernames,
+            library_titles=library_titles,
+            shown_title=str(entry.get("title") or ""),
         )
         if validated is None:
             continue
@@ -412,8 +924,6 @@ async def run_list_reasons(
     sleep: Any = None,
 ) -> dict[str, Any]:
     """Decorate already-written list rows with truthful reasons; never reorder or add rows."""
-    import asyncio
-
     del sleep
     settings = _settings_of(service)
     if not bool(getattr(settings, "list_reasons_enabled", False)):
@@ -447,6 +957,7 @@ async def run_list_reasons(
     counts = {"users": 0, "shown": 0, "decorated": 0, "fallback": 0, "calls": 0}
     status = "success"
     current = now or datetime.utcnow()
+    library_context = _load_library_context(service)
     try:
         for index, username in enumerate(names):
             entries = _shown_entries(service, username)
@@ -454,7 +965,16 @@ async def run_list_reasons(
                 continue
             counts["users"] += 1
             counts["shown"] += len(entries)
-            watched = collect_own_history_titles(service, username)
+            eligible = collect_own_history(service, username, context=library_context)
+            drivers_by_entry, offered_by_entry, offered_global = _offered_watched(
+                entries,
+                eligible,
+                library_context,
+            )
+            for entry in entries:
+                entry_id = str(entry.get("id") or "")
+                entry["_driving_watched"] = drivers_by_entry.get(entry_id, [])
+                entry["_offered_watched"] = offered_by_entry.get(entry_id, [])
             with service.session_scope() as session:
                 other_usernames = [
                     str(name)
@@ -465,7 +985,7 @@ async def run_list_reasons(
             batches = [entries[pos : pos + BATCH_SIZE] for pos in range(0, len(entries), BATCH_SIZE)]
             for batch in batches:
                 counts["calls"] += 1
-                messages = build_reason_messages(batch, watched)
+                messages = build_reason_messages(batch, offered_global)
                 try:
                     raw, calls = await _ask_model(llm_client, messages)
                     counts["calls"] += max(0, calls - 1)
@@ -475,8 +995,9 @@ async def run_list_reasons(
                 accepted = parse_reason_answer(
                     raw,
                     batch,
-                    history_titles=watched,
+                    history_titles=offered_global,
                     other_usernames=other_usernames,
+                    library_titles=library_context.get("known_titles", []),
                 )
                 if not accepted:
                     continue
@@ -545,8 +1066,8 @@ async def run_list_reasons(
 def build_snapshot(service: Any) -> dict[str, Any]:
     settings = _settings_of(service)
     with service.session_scope() as session:
-        suggested = int(session.query(SuggestedMedia).count())
-        stremio = int(session.query(StremioCatalogItem).count())
+        suggested = len(list(session.scalars(select(SuggestedMedia.id))))
+        stremio = len(list(session.scalars(select(StremioCatalogItem.id))))
     return {
         "enabled": bool(getattr(settings, "list_reasons_enabled", False)),
         "llm_configured": _provider_configured(settings),
@@ -560,9 +1081,11 @@ __all__ = [
     "BATCH_SIZE",
     "ENGINE",
     "MAX_OUTPUT_TOKENS",
+    "MAX_REASON_CHARS",
     "RETRY_MAX_OUTPUT_TOKENS",
     "build_reason_messages",
     "build_snapshot",
+    "collect_own_history",
     "collect_own_history_titles",
     "parse_reason_answer",
     "run_list_reasons",
