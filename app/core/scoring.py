@@ -10,6 +10,10 @@ from typing import Any, Callable
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from app.core.genre_vocab import canonical_genre, canonical_genres
+from app.core.scoring_distinctiveness import (
+    build_distinctiveness_profile,
+    rank_distinctiveness_candidates,
+)
 from app.core.scoring_history import build_full_history_decayed_profile
 from app.core.scoring_tastes import build_separate_tastes_profile, rank_separate_tastes_candidates
 from app.core.services import VanguarrService
@@ -186,6 +190,14 @@ def step3_separate_tastes_build_profile(
     return build_separate_tastes_profile(username, history, hearts)
 
 
+def step4_distinctiveness_build_profile(
+    username: str,
+    history: list[dict[str, Any]],
+    hearts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return build_distinctiveness_profile(username, history, hearts)
+
+
 @dataclass(frozen=True)
 class ScoringVariant:
     name: str
@@ -233,6 +245,15 @@ VARIANTS: dict[str, ScoringVariant] = {
         ),
         build_profile=step3_separate_tastes_build_profile,
         rank_candidates=rank_separate_tastes_candidates,
+    ),
+    "step4_distinctiveness": ScoringVariant(
+        name="step4_distinctiveness",
+        description=(
+            "Step 4: genre affinity weighted by user genre share against the candidate pool's "
+            "genre share, with combination bonuses and no flat cap every candidate reaches."
+        ),
+        build_profile=step4_distinctiveness_build_profile,
+        rank_candidates=rank_distinctiveness_candidates,
     ),
 }
 

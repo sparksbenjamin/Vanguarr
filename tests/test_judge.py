@@ -203,7 +203,13 @@ def test_evaluate_export_rejects_unknown_variant() -> None:
 def test_evaluate_export_compares_named_step_variant_with_baseline() -> None:
     report = evaluate_export(
         _synthetic_household(),
-        variant_names=["baseline", "step1_genre_vocab", "step2_history_decay", "step3_separate_tastes"],
+        variant_names=[
+            "baseline",
+            "step1_genre_vocab",
+            "step2_history_decay",
+            "step3_separate_tastes",
+            "step4_distinctiveness",
+        ],
     )
 
     assert list(report["variants"]) == [
@@ -211,6 +217,7 @@ def test_evaluate_export_compares_named_step_variant_with_baseline() -> None:
         "step1_genre_vocab",
         "step2_history_decay",
         "step3_separate_tastes",
+        "step4_distinctiveness",
     ]
     assert report["variants"]["step1_genre_vocab"]["summary"]["hidden_total"] == report[
         "variants"
@@ -219,6 +226,9 @@ def test_evaluate_export_compares_named_step_variant_with_baseline() -> None:
         "variants"
     ]["baseline"]["summary"]["hidden_total"]
     assert report["variants"]["step3_separate_tastes"]["summary"]["hidden_total"] == report[
+        "variants"
+    ]["baseline"]["summary"]["hidden_total"]
+    assert report["variants"]["step4_distinctiveness"]["summary"]["hidden_total"] == report[
         "variants"
     ]["baseline"]["summary"]["hidden_total"]
     assert report["variants"]["step1_genre_vocab"]["users"]["alex"]["14d"]["overall"][
