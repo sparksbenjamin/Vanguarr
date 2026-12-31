@@ -1170,32 +1170,37 @@ def test_filter_suggestion_candidates_for_display_uses_final_score_threshold() -
 
 
 def test_suggestion_exclusion_context_filters_recent_repeat_and_in_progress_titles() -> None:
+    now = datetime.utcnow()
+
+    def played_days_ago(days: int) -> str:
+        return (now - timedelta(days=days)).replace(microsecond=0).isoformat() + "Z"
+
     history = [
         {
             "Name": "Movie Fresh",
             "Type": "Movie",
             "ProviderIds": {"Tmdb": "101"},
-            "UserData": {"LastPlayedDate": "2026-04-08T10:00:00Z"},
+            "UserData": {"LastPlayedDate": played_days_ago(2)},
         },
         {
             "Name": "Movie Old",
             "Type": "Movie",
             "ProviderIds": {"Tmdb": "202"},
-            "UserData": {"LastPlayedDate": "2026-02-01T10:00:00Z"},
+            "UserData": {"LastPlayedDate": played_days_ago(90)},
         },
         {
             "Name": "Show Loop",
             "SeriesName": "Show Loop",
             "Type": "Episode",
             "ProviderIds": {"Tmdb": "303"},
-            "UserData": {"LastPlayedDate": "2026-03-20T10:00:00Z"},
+            "UserData": {"LastPlayedDate": played_days_ago(30)},
         },
         {
             "Name": "Show Loop",
             "SeriesName": "Show Loop",
             "Type": "Episode",
             "ProviderIds": {"Tmdb": "303"},
-            "UserData": {"LastPlayedDate": "2026-03-18T10:00:00Z"},
+            "UserData": {"LastPlayedDate": played_days_ago(32)},
         },
     ]
     in_progress = [
@@ -2333,6 +2338,9 @@ def test_build_backtest_report_replays_watch_history_hits(tmp_path) -> None:
         async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict]:
             assert user_id == "user-1"
             assert limit is None
+            now = datetime.utcnow()
+            baseline_played = (now - timedelta(days=120)).replace(microsecond=0).isoformat() + "Z"
+            holdout_played = (now - timedelta(days=5)).replace(microsecond=0).isoformat() + "Z"
             return [
                 {
                     "Name": "Anchor Show",
@@ -2340,7 +2348,7 @@ def test_build_backtest_report_replays_watch_history_hits(tmp_path) -> None:
                     "Genres": ["Sci-Fi", "Adventure"],
                     "ProviderIds": {"Tmdb": "501"},
                     "CommunityRating": 8.4,
-                    "UserData": {"LastPlayedDate": "2026-01-10T12:00:00Z"},
+                    "UserData": {"LastPlayedDate": baseline_played},
                 },
                 {
                     "Name": "Orbit Kids",
@@ -2348,7 +2356,7 @@ def test_build_backtest_report_replays_watch_history_hits(tmp_path) -> None:
                     "Genres": ["Sci-Fi", "Adventure"],
                     "ProviderIds": {"Tmdb": "702"},
                     "CommunityRating": 8.0,
-                    "UserData": {"LastPlayedDate": "2026-04-12T12:00:00Z"},
+                    "UserData": {"LastPlayedDate": holdout_played},
                 },
             ]
 
