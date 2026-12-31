@@ -733,4 +733,38 @@ def test_jellyfin_client_user_library_item_ids_pages_with_user_policy(tmp_path) 
     assert calls[0]["params"]["userId"] == "alice-id"
     assert calls[0]["params"]["includeItemTypes"] == "Movie,Series"
     assert calls[0]["params"]["collapseBoxSetItems"] == "false"
+    assert calls[0]["params"]["enableImages"] == "false"
+    assert calls[0]["params"]["enableUserData"] == "false"
     assert calls[1]["params"]["startIndex"] == 500
+
+
+def test_library_access_reads_at_most_three_people_at_a_time(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library_item(MOVIE_ITEM, title="The Matrix", tmdb_id=603)
+    names = [f"user{index}" for index in range(7)]
+    harness.jf.users = [
+        {"Id": f"user-id-{index}", "Name": name, "Policy": {}}
+        for index, name in enumerate(names)
+    ]
+    harness.jf.user_items = {
+        f"user-id-{index}": [MOVIE_ITEM] for index in range(len(names))
+    }
+    original = harness.jf.get_user_library_item_ids
+    active = 0
+    peak = 0
+
+    async def tracked(user_id: str):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0.02)
+            return await original(user_id)
+        finally:
+            active -= 1
+
+    harness.jf.get_user_library_item_ids = tracked  # type: ignore[method-assign]
+    access = asyncio.run(viewing_merge.build_library_access(harness.service, names))
+    assert peak == viewing_merge.ACCESS_MAX_CONCURRENT_USERS == 3
+    assert list(access) == names
+    assert all(access[name] == ["movie:603"] for name in names)

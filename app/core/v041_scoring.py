@@ -879,7 +879,7 @@ def score_recipe(
             if cleaned in index.index_by_key and cleaned not in seen_candidates:
                 if cleaned in blocked:
                     continue
-                if cleaned in watched_before and candidate_title_keys is None:
+                if cleaned in watched_before:
                     continue
                 candidate_keys.append(cleaned)
                 seen_candidates.add(cleaned)

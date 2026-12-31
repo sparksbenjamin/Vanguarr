@@ -398,10 +398,20 @@ async def refresh_v041_lists(
             )
             stored_total += stored
             if stremio_enabled:
+                stremio_candidates = candidates
+                if result.get("starter_list"):
+                    on_demand_candidates = _starter_on_demand_candidates(
+                        score,
+                        recipe_input=recipe_input,
+                        username=name,
+                        library_by_key=library_by_key,
+                    )
+                    if on_demand_candidates:
+                        stremio_candidates = on_demand_candidates
                 stremio_total += _store_stremio_snapshot(
                     service,
                     username=name,
-                    candidates=candidates,
+                    candidates=stremio_candidates,
                     library_by_key=library_by_key,
                     limit=stremio_limit,
                     now=current,
@@ -453,6 +463,67 @@ async def refresh_v041_lists(
         )
         raise
     return {"status": status, "summary": summary, "detail": detail}
+
+
+def _starter_on_demand_candidates(
+    score: Callable[..., dict[str, Any]],
+    *,
+    recipe_input: dict[str, Any],
+    username: str,
+    library_by_key: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Starter Stremio picks: rank only the on-demand library titles for this person.
+
+    Starter suggestion picks are mostly owned library titles, which Stremio cannot stream, so
+    the starter Stremio catalog is filled from the on-demand titles with the same starter
+    ranking (household favorites within limits, popularity, quality) and exclusions.
+    """
+    on_demand_keys = [
+        str(key)
+        for key, entry in sorted(library_by_key.items())
+        if isinstance(entry, dict) and bool(entry.get("on_demand"))
+    ]
+    if not on_demand_keys:
+        return []
+    on_demand_set = set(on_demand_keys)
+
+    def _filtered(result: Any) -> list[dict[str, Any]]:
+        if not isinstance(result, dict):
+            return []
+        return [
+            item
+            for item in (result.get("titles") or [])
+            if isinstance(item, dict) and str(item.get("title_key") or "") in on_demand_set
+        ]
+
+    try:
+        candidates = _filtered(
+            score(
+                recipe_input,
+                username=username,
+                candidate_title_keys=on_demand_keys,
+            )
+        )
+    except TypeError:
+        candidates = []
+    if candidates:
+        return candidates
+
+    # Injected scorers may not accept the candidate list; fall back to the real recipe for
+    # the on-demand starter fill so production and tests still get a full streamable catalog.
+    default_score = _default_scorer()
+    if default_score is not None and default_score is not score:
+        try:
+            return _filtered(
+                default_score(
+                    recipe_input,
+                    username=username,
+                    candidate_title_keys=on_demand_keys,
+                )
+            )
+        except Exception:  # noqa: BLE001 - a broken fallback must not break the other lists
+            return []
+    return []
 
 
 def _store_suggested_snapshot(

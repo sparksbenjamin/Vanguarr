@@ -392,6 +392,72 @@ def test_refresh_uses_real_v041_scoring_for_recipe_and_starter_profiles(tmp_path
     assert {"suggested_movies", "suggested_shows"}.issubset({row.list_key for row in impressions})
 
 
+def test_starter_stremio_catalog_fills_from_on_demand_titles(tmp_path) -> None:
+    harness = Harness(tmp_path, suggestions_limit=20, stremio_catalog_limit=4)
+    all_ids: list[str] = []
+    for index in range(25):
+        movie_id = f"owned-movie-{index:02d}"
+        show_id = f"owned-show-{index:02d}"
+        harness.add_library_item(
+            movie_id,
+            title=f"A Owned Movie {index:02d}",
+            tmdb_id=1000 + index,
+            imdb_id=f"tt{1000 + index}",
+        )
+        harness.add_library_item(
+            show_id,
+            title=f"A Owned Show {index:02d}",
+            media_type="tv",
+            tmdb_id=3000 + index,
+        )
+        all_ids.extend([movie_id, show_id])
+    on_demand_keys: set[str] = set()
+    for index in range(4):
+        movie_id = f"stream-movie-{index:02d}"
+        show_id = f"stream-show-{index:02d}"
+        movie_tmdb = 2000 + index
+        show_tmdb = 4000 + index
+        harness.add_library_item(
+            movie_id,
+            title=f"Z Stream Movie {index:02d}",
+            tmdb_id=movie_tmdb,
+            imdb_id=f"tt{movie_tmdb}",
+            on_demand=True,
+        )
+        harness.add_library_item(
+            show_id,
+            title=f"Z Stream Show {index:02d}",
+            media_type="tv",
+            tmdb_id=show_tmdb,
+            imdb_id=f"tt{show_tmdb}",
+            on_demand=True,
+        )
+        all_ids.extend([movie_id, show_id])
+        on_demand_keys.update({f"movie:{movie_tmdb}", f"tv:{show_tmdb}"})
+    harness.jf.user_items[ALICE_ID] = list(all_ids)
+    harness.jf.user_items[BOB_ID] = list(all_ids)
+    harness.complete_fill()
+
+    result = asyncio.run(v041_lists.refresh_v041_lists(harness.service, trigger="test"))
+    assert result["status"] == "success"
+
+    with harness.session_factory() as session:
+        alice_suggestions = list(
+            session.scalars(select(SuggestedMedia).where(SuggestedMedia.username == "alice"))
+        )
+        alice_stremio = list(
+            session.scalars(select(StremioCatalogItem).where(StremioCatalogItem.username == "alice"))
+        )
+    assert len(alice_suggestions) == 40  # starter suggestions stay 20 movies + 20 shows
+    assert all(json.loads(row.payload_json)["recipe"]["label"] == "starter" for row in alice_suggestions)
+    assert len(alice_stremio) == 4  # stremio_catalog_limit, filled from on-demand titles
+    assert all(
+        json.loads(row.payload_json)["title_key"] in on_demand_keys
+        for row in alice_stremio
+    )
+    assert {row.media_type for row in alice_stremio} == {"movie", "tv"}
+
+
 def test_stremio_part_is_skipped_when_the_catalog_is_disabled(tmp_path) -> None:
     harness = Harness(tmp_path, stremio_catalog_enabled=False)
     harness.add_library_item(MOVIE_ONDEMAND, title="Heat", tmdb_id=949, imdb_id="tt0113277", on_demand=True)
