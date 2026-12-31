@@ -1,5 +1,8 @@
 import asyncio
+from types import SimpleNamespace
+from typing import Any
 
+import app.api.llm as llm_module
 from app.api.llm import LLMClient
 from app.core.settings import LLMProviderSettings, Settings
 
@@ -119,3 +122,64 @@ def test_generate_messages_uses_role_specific_provider_chain(monkeypatch) -> Non
 
     assert decision_result == "Decision Ollama"
     assert enrichment_result == "Enrichment OpenAI"
+
+
+def _reasoning_provider(**overrides: Any) -> LLMProviderSettings:
+    values: dict[str, Any] = {
+        "name": "Reasoning Gateway",
+        "provider": "openai",
+        "model": "openai/vpn/cub",
+        "api_key": "fake-key",
+    }
+    values.update(overrides)
+    return LLMProviderSettings(**values)
+
+
+def test_provider_connection_accepts_empty_reply_truncated_by_token_limit(monkeypatch) -> None:
+    provider = _reasoning_provider()
+    settings = Settings(llm_providers=(provider,), openai_api_key="fake-key")
+    captured: dict = {}
+
+    async def fake_acompletion(*, messages, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=""),
+                    finish_reason="length",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(llm_module, "acompletion", fake_acompletion)
+
+    check = asyncio.run(LLMClient(settings).test_connection())
+
+    assert check.ok is True
+    assert "responded for model openai/vpn/cub" in check.detail
+    assert captured["max_tokens"] == llm_module.PROVIDER_CONNECTION_MAX_TOKENS
+    assert captured["timeout"] == llm_module.PROVIDER_CONNECTION_TIMEOUT_SECONDS
+
+
+def test_provider_connection_timeout_respects_lower_provider_timeout(monkeypatch) -> None:
+    provider = _reasoning_provider(timeout_seconds=5)
+    settings = Settings(llm_providers=(provider,), openai_api_key="fake-key")
+    captured: dict = {}
+
+    async def fake_acompletion(*, messages, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="OK"),
+                    finish_reason="stop",
+                )
+            ]
+        )
+
+    monkeypatch.setattr(llm_module, "acompletion", fake_acompletion)
+
+    check = asyncio.run(LLMClient(settings).test_provider(provider))
+
+    assert check.ok is True
+    assert captured["timeout"] == 5
