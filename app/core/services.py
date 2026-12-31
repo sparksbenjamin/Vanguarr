@@ -41,6 +41,7 @@ from app.core.prompts import (
     build_profile_enrichment_messages,
     build_suggestion_messages,
 )
+from app.core.run_summary import failed_user_summary_suffix
 from app.core.settings import Settings
 
 
@@ -2247,6 +2248,7 @@ class VanguarrService:
                     f"Updated {len(updated_users)} profile(s), refreshed {suggestion_refreshes} "
                     f"suggestion snapshot(s), inferred {watched_request_updates} watched request(s), "
                     f"with {len(errors)} error(s)."
+                    f"{failed_user_summary_suffix(errors, processed_usernames)}"
                 )
             else:
                 status = "success"
@@ -3155,6 +3157,7 @@ class VanguarrService:
                     summary = (
                         f"Refreshed {len(refreshed_users)} user suggestion snapshot(s), "
                         f"stored {stored} suggestion(s), scored {scored} available item(s), errors {len(errors)}."
+                        f"{failed_user_summary_suffix(errors, processed_usernames)}"
                     )
                 else:
                     status = "success"
@@ -3602,6 +3605,7 @@ class VanguarrService:
         skipped = 0
         material_changes = 0
         refreshed_users: list[str] = []
+        suggestion_usernames: list[str] = []
         errors: list[str] = []
         sync_libraries: list[dict[str, Any]] = []
         suggestion_refresh: dict[str, Any] = {
@@ -3815,6 +3819,9 @@ class VanguarrService:
             if self.settings.suggestions_enabled:
                 if material_changes > 0:
                     users = await self.media_server.list_users()
+                    suggestion_usernames = [
+                        str(user.get("Name") or "unknown") for user in users
+                    ]
                     suggestion_refresh["state"] = "running"
                     suggestion_refresh["total_users"] = len(users)
                     processed_users = 0
@@ -3882,6 +3889,7 @@ class VanguarrService:
                     f"Indexed {indexed} Jellyfin item(s), added {added}, updated {updated}, "
                     f"unchanged {unchanged}, removed {removed}, skipped {skipped}, {suggestion_clause}, "
                     f"errors {len(errors)}."
+                    f"{failed_user_summary_suffix(errors, suggestion_usernames)}"
                 )
             else:
                 status = "success"
