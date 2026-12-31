@@ -3154,6 +3154,7 @@ class VanguarrService:
         seen_imdb_ids: set[tuple[str, str]] = set()
         skipped_missing_imdb = 0
         skipped_low_score = 0
+        skipped_unreleased = 0
 
         for candidate in candidates:
             if len(rows) >= limit:
@@ -3164,6 +3165,9 @@ class VanguarrService:
             stremio_type = stremio_catalog.MEDIA_TYPE_TO_STREMIO_TYPE.get(media_type)
             title = str(candidate.get("title") or "").strip()
             if stremio_type is None or not title:
+                continue
+            if stremio_catalog.is_future_release(candidate.get("release_date")):
+                skipped_unreleased += 1
                 continue
 
             features = candidate.get("recommendation_features")
@@ -3228,6 +3232,7 @@ class VanguarrService:
             "stored": len(rows),
             "skipped_missing_imdb": skipped_missing_imdb,
             "skipped_low_score": skipped_low_score,
+            "skipped_unreleased": skipped_unreleased,
         }
 
     async def refresh_stremio_catalogs(self, username: str | None = None) -> dict[str, Any]:
@@ -3241,6 +3246,7 @@ class VanguarrService:
         stored = 0
         skipped_missing_imdb = 0
         skipped_low_score = 0
+        skipped_unreleased = 0
         errors: list[str] = []
         status = "success"
         summary = ""
@@ -3274,6 +3280,7 @@ class VanguarrService:
                         "stored": 0,
                         "skipped_missing_imdb": 0,
                         "skipped_low_score": 0,
+                        "skipped_unreleased": 0,
                         "errors": [],
                     },
                 )
@@ -3286,6 +3293,7 @@ class VanguarrService:
                         stored += int(result.get("stored") or 0)
                         skipped_missing_imdb += int(result.get("skipped_missing_imdb") or 0)
                         skipped_low_score += int(result.get("skipped_low_score") or 0)
+                        skipped_unreleased += int(result.get("skipped_unreleased") or 0)
                     except Exception as exc:
                         logger.exception("Stremio catalog refresh failed for %s.", current_username)
                         errors.append(f"{current_username}: {exc}")
@@ -3304,6 +3312,7 @@ class VanguarrService:
                             "stored": stored,
                             "skipped_missing_imdb": skipped_missing_imdb,
                             "skipped_low_score": skipped_low_score,
+                            "skipped_unreleased": skipped_unreleased,
                             "errors": list(errors),
                         },
                     )
@@ -3315,12 +3324,14 @@ class VanguarrService:
                     status = "partial"
                     summary = (
                         f"Refreshed {len(refreshed_users)} Stremio catalog profile(s), stored {stored} title(s), "
-                        f"skipped {skipped_missing_imdb} without an IMDb id, errors {len(errors)}."
+                        f"skipped {skipped_unreleased} unreleased, {skipped_missing_imdb} without an IMDb id, "
+                        f"{skipped_low_score} below the minimum score, errors {len(errors)}."
                     )
                 else:
                     summary = (
                         f"Refreshed {len(refreshed_users)} Stremio catalog profile(s), stored {stored} title(s), "
-                        f"skipped {skipped_missing_imdb} without an IMDb id."
+                        f"skipped {skipped_unreleased} unreleased, {skipped_missing_imdb} without an IMDb id, "
+                        f"{skipped_low_score} below the minimum score."
                     )
         except Exception as exc:
             status = "error"
@@ -3342,6 +3353,7 @@ class VanguarrService:
                 "stored": stored,
                 "skipped_missing_imdb": skipped_missing_imdb,
                 "skipped_low_score": skipped_low_score,
+                "skipped_unreleased": skipped_unreleased,
                 "errors": list(errors),
             },
             finished=True,
@@ -3356,6 +3368,7 @@ class VanguarrService:
             "stored": stored,
             "skipped_missing_imdb": skipped_missing_imdb,
             "skipped_low_score": skipped_low_score,
+            "skipped_unreleased": skipped_unreleased,
             "errors": errors,
         }
 

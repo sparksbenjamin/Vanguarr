@@ -264,6 +264,8 @@ a Seerr request first.
   the Seer detail endpoints) because Gelato keys items on IMDb ids.
 * **No requests created:** the refresh uses the Decision Engine shortlist but
   never creates Seer requests, so it is safe to run with live requests enabled.
+* **What gets dropped:** titles that are not out yet, titles without an IMDb
+  id, and titles below `Stremio Catalog Minimum Score`.
 
 ### Wiring it into Gelato
 

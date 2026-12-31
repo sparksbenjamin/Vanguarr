@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 import asyncio
 
@@ -141,6 +141,18 @@ def test_meta_from_item_falls_back_to_metahub_poster() -> None:
     assert "releaseInfo" not in meta
 
 
+def test_is_future_release() -> None:
+    today = date(2026, 12, 31)
+
+    assert stremio.is_future_release("2026-12-30", today=today) is False
+    assert stremio.is_future_release("2026-12-31", today=today) is False
+    assert stremio.is_future_release("2027-01-01", today=today) is True
+    assert stremio.is_future_release("2026", today=today) is False
+    assert stremio.is_future_release("2028", today=today) is True
+    assert stremio.is_future_release("", today=today) is False
+    assert stremio.is_future_release(None, today=today) is False
+
+
 def test_refresh_stremio_catalogs_stores_ranked_items() -> None:
     settings = Settings(stremio_catalog_limit=5, stremio_catalog_min_score=0.25)
     service, testing_session_local = _make_service(settings)
@@ -186,6 +198,14 @@ def test_refresh_stremio_catalogs_stores_ranked_items() -> None:
             "external_ids": {"tmdb": "604", "imdb": "tt0234215"},
             "recommendation_features": {"deterministic_score": 0.1},
         },
+        {
+            "media_type": "movie",
+            "media_id": 605,
+            "title": "Not Out Yet",
+            "release_date": "2099-01-01",
+            "external_ids": {"tmdb": "605", "imdb": "tt9999999"},
+            "recommendation_features": {"deterministic_score": 0.7},
+        },
     ]
 
     async def fake_prepare(user, *, shortlist_limit=None, existing_payload=None):
@@ -212,6 +232,7 @@ def test_refresh_stremio_catalogs_stores_ranked_items() -> None:
     assert result["stored"] == 2
     assert result["skipped_missing_imdb"] == 1
     assert result["skipped_low_score"] == 1
+    assert result["skipped_unreleased"] == 1
 
     with testing_session_local() as session:
         rows = list(session.scalars(select(StremioCatalogItem).order_by(StremioCatalogItem.rank.asc())))

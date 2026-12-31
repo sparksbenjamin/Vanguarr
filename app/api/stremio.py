@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import date
 from typing import Any
 
 ADDON_ID = "org.vanguarr.stremio"
@@ -143,6 +144,31 @@ def build_manifest(
         ],
         "behaviorHints": {"configurable": False},
     }
+
+
+def is_future_release(release_date: Any, *, today: date | None = None) -> bool:
+    """Return True when a TMDb-style release date is in the future.
+
+    Accepts ``YYYY-MM-DD`` and ``YYYY`` values. A bare year is only treated as
+    future when it is beyond the current year, because the day is unknown.
+    """
+    raw = str(release_date or "").strip()
+    if not raw:
+        return False
+    reference = today or date.today()
+    match = re.match(r"^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?", raw)
+    if not match:
+        return False
+    year = int(match.group(1))
+    month = int(match.group(2)) if match.group(2) else None
+    day = int(match.group(3)) if match.group(3) else None
+    if month is None or day is None:
+        return year > reference.year
+    try:
+        parsed = date(year, month, day)
+    except ValueError:
+        return year > reference.year
+    return parsed > reference
 
 
 def poster_url_for(poster_path: Any, imdb_id: str) -> str:
