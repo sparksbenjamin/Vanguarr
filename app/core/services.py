@@ -319,8 +319,12 @@ class VanguarrService:
     ) -> dict[str, Any]:
         """Fast V-041 list refresh (recipe path, no model calls)."""
 
-        return await v041_lists.refresh_v041_lists(
-            self, trigger=trigger, usernames=usernames, now=now
+        if not v041_lists.recipe_owns_lists(self, now=now):
+            return await v041_lists.refresh_v041_lists(
+                self, trigger=trigger, usernames=usernames, now=now
+            )
+        return await v041_lists.refresh_lists_for(
+            self, usernames=usernames, trigger=trigger, now=now
         )
 
     def get_v041_lists_snapshot(self) -> dict[str, Any]:
@@ -3188,6 +3192,13 @@ class VanguarrService:
         }
 
     async def run_suggested_for_you(self, username: str | None = None) -> dict[str, Any]:
+        if v041_lists.recipe_owns_lists(self):
+            # One owner of suggested_media: while the V-041 recipe is active (and its first
+            # fill is complete) the older writer steps aside; the recipe refreshes the lists
+            # with no model calls. While the fill is incomplete the old path below still runs.
+            return await v041_lists.refresh_lists_for(
+                self, username=username, trigger="suggested_for_you"
+            )
         logger.info("Suggested For You refresh started for target=%s", username or "all-users")
         with self.session_scope() as session:
             task = self._start_task(session, "suggested_for_you")
@@ -3519,6 +3530,12 @@ class VanguarrService:
 
     async def refresh_stremio_catalogs(self, username: str | None = None) -> dict[str, Any]:
         """Rebuild the per-profile Stremio catalog snapshots that Gelato imports."""
+        if v041_lists.recipe_owns_lists(self):
+            # One owner of stremio_catalog_items while the V-041 recipe is active: the older
+            # Stremio writer steps aside and the recipe rebuilds both lists instead.
+            return await v041_lists.refresh_lists_for(
+                self, username=username, trigger="stremio_catalog"
+            )
         logger.info("Stremio catalog refresh started for target=%s", username or "all-users")
         with self.session_scope() as session:
             task = self._start_task(session, "stremio_catalog")
@@ -4815,6 +4832,13 @@ class VanguarrService:
             if self._candidate_feedback_block_reason(candidate, profile_payload) is None
             and self._suggestion_exclusion_reason(candidate, exclusion_context) is None
         ]
+        # Parental limits apply to today's Suggested For You too: above-limit and unrated
+        # titles are never suggested to a limited account (fail closed).
+        filtered_candidates, _parental_blocked = await self._filter_candidates_for_parental_limit(
+            current_username,
+            user,
+            filtered_candidates,
+        )
         scoring_version = str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower()
         scoring_context = (
             self._v040_scoring_context(

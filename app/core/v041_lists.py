@@ -114,6 +114,159 @@ def kickoff_fill_if_pending(service: Any, runner: Any) -> list[str]:
     return launched
 
 
+class _RefreshCoalescer:
+    """Collapse overlapping suggestion/Stremio triggers into as few recipe refreshes as possible."""
+
+    def __init__(self) -> None:
+        self.running = False
+        self.current_all = False
+        self.current_users: set[str] = set()
+        self.pending_all = False
+        self.pending_users: set[str] = set()
+
+
+def _coalescer_for(service: Any) -> _RefreshCoalescer:
+    coalescer = getattr(service, "_v041_refresh_coalescer", None)
+    if not isinstance(coalescer, _RefreshCoalescer):
+        coalescer = _RefreshCoalescer()
+        try:
+            setattr(service, "_v041_refresh_coalescer", coalescer)
+        except Exception:  # noqa: BLE001 - a read-only service object still gets no coalescing
+            pass
+    return coalescer
+
+
+def recipe_owns_lists(service: Any, *, now: datetime | None = None) -> bool:
+    """True while the V-041 recipe is the active scoring and its first fill is complete.
+
+    Then the recipe is the only writer of suggested_media and stremio_catalog_items: every
+    trigger that would refresh suggestions or the Stremio catalog is routed here instead of
+    the older writers, and makes no model calls. While the first fill is incomplete the old
+    path keeps working.
+    """
+    settings = _settings_of(service)
+    if _scoring_version(settings) != SCORING_VERSION:
+        return False
+    return bool(fill_status(service, now=now)["complete"])
+
+
+def _coalesce_answer(username: str | None) -> dict[str, Any]:
+    target = "all users" if not username else username
+    return {
+        "status": "coalesced",
+        "summary": f"A V-041 list refresh is already running; {target} is covered by it.",
+    }
+
+
+async def refresh_lists_for(
+    service: Any,
+    *,
+    username: str | None = None,
+    usernames: list[str] | None = None,
+    trigger: str = "manual",
+    now: datetime | None = None,
+    scorer: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Single owner path for suggestion and Stremio refreshes while the recipe is active.
+
+    Overlapping triggers collapse: a trigger for people already covered by the run in progress
+    is answered at once without a second run, other people queue one follow-up pass, and a
+    trigger for everyone is covered by an all-users run (or queues one). No model calls.
+    """
+    if usernames is not None:
+        cleaned = sorted({str(name).strip() for name in usernames if str(name or "").strip()})
+        requested: set[str] | None = set(cleaned) or None
+    else:
+        single = str(username or "").strip()
+        requested = {single} if single else None
+
+    coalescer = _coalescer_for(service)
+    if coalescer.running:
+        if requested is None:
+            if coalescer.current_all or coalescer.pending_all:
+                return _coalesce_answer(None)
+            coalescer.pending_all = True
+            return _coalesce_answer(None)
+        if coalescer.current_all:
+            return _coalesce_answer(username or ", ".join(sorted(requested)))
+        if requested <= coalescer.current_users:
+            return _coalesce_answer(username or ", ".join(sorted(requested)))
+        if coalescer.pending_all:
+            return _coalesce_answer(username or ", ".join(sorted(requested)))
+        missing = requested - coalescer.pending_users - coalescer.current_users
+        if not missing:
+            return _coalesce_answer(username or ", ".join(sorted(requested)))
+        coalescer.pending_users |= missing
+        return _coalesce_answer(username or ", ".join(sorted(requested)))
+
+    coalescer.running = True
+    active_targets: list[str] | None = sorted(requested) if requested is not None else None
+    active_trigger = trigger
+    last_result: dict[str, Any] = {"status": "success"}
+    try:
+        while True:
+            coalescer.current_all = active_targets is None
+            coalescer.current_users = set(active_targets or [])
+            last_result = await refresh_v041_lists(
+                service,
+                trigger=active_trigger,
+                usernames=active_targets,
+                now=now,
+                scorer=scorer,
+            )
+            if coalescer.pending_all:
+                coalescer.pending_all = False
+                coalescer.pending_users = set()
+                active_targets = None
+                active_trigger = f"{trigger}+coalesced"
+                continue
+            if coalescer.pending_users:
+                extra = sorted(coalescer.pending_users - coalescer.current_users)
+                coalescer.pending_users = set()
+                if extra:
+                    active_targets = extra
+                    active_trigger = f"{trigger}+coalesced"
+                    continue
+            break
+        return last_result
+    finally:
+        coalescer.running = False
+        coalescer.current_all = False
+        coalescer.current_users = set()
+
+
+def react_to_scoring_version_change(
+    service: Any,
+    runner: Any,
+    previous_version: Any,
+    new_version: Any,
+) -> str:
+    """Rebuild the lists right away when SCORING_VERSION is switched (BLOCKER 7).
+
+    Switching to v041_recipe refreshes the lists with the recipe (and kicks the first fill if
+    it is still pending, so the old path keeps working meanwhile). Switching back to baseline
+    (or any non-recipe version) rebuilds suggestions and Stremio catalogs with today's path.
+    """
+    previous = str(previous_version or "baseline").strip().lower()
+    current = str(new_version or "baseline").strip().lower()
+    if previous == current:
+        return ""
+    if current == SCORING_VERSION:
+        kicked = kickoff_fill_if_pending(service, runner)
+        started, _message = runner.launch_v041_lists(source="settings_switch")
+        detail = "first fill started" if kicked else "first fill already complete"
+        if started:
+            return f"Switched to {SCORING_VERSION}: refreshing the lists with the V-041 recipe now ({detail})."
+        return f"Switched to {SCORING_VERSION}: a V-041 list refresh is already running ({detail})."
+    if previous == SCORING_VERSION:
+        suggested_started, _ = runner.launch_suggested_for_you(None, source="settings_switch")
+        stremio_started, _ = runner.launch_stremio_catalog(None, source="settings_switch")
+        if suggested_started or stremio_started:
+            return "Switched back to today's scoring: rebuilding suggestions and Stremio catalogs now."
+        return "Switched back to today's scoring: a suggestion or Stremio refresh is already running."
+    return ""
+
+
 async def _usernames(service: Any, merged: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
     """Jellyfin user names -> ids, unioned with users that have viewing events."""
     names: dict[str, str] = {}
@@ -542,6 +695,9 @@ __all__ = [
     "build_snapshot",
     "fill_status",
     "kickoff_fill_if_pending",
+    "react_to_scoring_version_change",
+    "recipe_owns_lists",
+    "refresh_lists_for",
     "refresh_v041_lists",
     "v041_title_key",
 ]

@@ -718,13 +718,35 @@ async def settings_save(request: Request) -> RedirectResponse:
     elif settings_page_def.kind == "providers":
         provider_payloads = parse_provider_payloads(form)
 
+    previous_scoring_version = str(
+        getattr(current_settings(request.app), "scoring_version", "baseline") or "baseline"
+    )
     try:
         request.app.state.settings.manager.save_settings(setting_values, provider_payloads)
         apply_runtime_settings(request.app, force=True)
     except (ValidationError, ValueError) as exc:
         return redirect_with_toast(settings_page_def.href, format_validation_error(exc))
 
-    return redirect_with_toast(settings_page_def.href, f"Saved {settings_page_def.title.lower()} settings.")
+    new_scoring_version = str(
+        getattr(current_settings(request.app, force=True), "scoring_version", "baseline") or "baseline"
+    )
+    switch_message = ""
+    try:
+        from app.core.v041_lists import react_to_scoring_version_change
+
+        switch_message = react_to_scoring_version_change(
+            request.app.state.vanguarr,
+            request.app.state.background_runner,
+            previous_scoring_version,
+            new_scoring_version,
+        )
+    except Exception:  # noqa: BLE001 - a failed rebuild kickoff must not fail the save
+        logging.getLogger("vanguarr").exception("Scoring version switch kickoff failed")
+
+    saved_message = f"Saved {settings_page_def.title.lower()} settings."
+    if switch_message:
+        saved_message = f"{saved_message} {switch_message}"
+    return redirect_with_toast(settings_page_def.href, saved_message)
 
 
 @app.post("/api/settings/llm/provider-test")

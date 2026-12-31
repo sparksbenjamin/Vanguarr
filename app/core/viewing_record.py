@@ -1300,7 +1300,7 @@ async def run_viewing_record(
             try:
                 from app.core import v041_lists
 
-                refresh = await v041_lists.refresh_v041_lists(service, trigger="after_finish")
+                refresh = await v041_lists.refresh_lists_for(service, trigger="after_finish")
                 detail["list_refresh"] = {
                     "status": refresh.get("status"),
                     "summary": refresh.get("summary"),

@@ -195,6 +195,13 @@ produced it, and a counter shows how many started titles had been on a shown lis
 use decides which scoring wins. While the recipe version is not active, the fast path does
 nothing and today's suggestion refresh keeps running unchanged.
 
+While the V-041 recipe is active and its first fill is complete, the recipe is the only
+writer of the Suggested For You rows and the Stremio catalog rows: suggestion and Stremio
+triggers route to the recipe refresh (for that person or all users, overlapping triggers
+collapse into as few runs as possible) and make no model calls; while the fill is incomplete
+the older path keeps working. Switching the scoring version rebuilds the lists immediately -
+with the recipe when switched on, with today's path when switched back.
+
 Parental limits are enforced before any list is built: for a limited Jellyfin account, titles
 above its limit or without a usable rating (library `OfficialRating`, else the TMDb
 certification stored with the facts) are dropped from the V-041 allowed keys and from today's
