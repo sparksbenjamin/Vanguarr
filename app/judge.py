@@ -20,7 +20,7 @@ from app.core.services import VanguarrService
 from app.core.settings import Settings
 from app.core.v040_liking import viewing_record_lookup
 from app.core.v041_phantom import filter_phantom_history_items
-from app.core.v041_replay import evaluate_v041_replay_file
+from app.core.v041_replay import V041ReplayRefused, evaluate_v041_replay_file
 
 
 EXPORT_SCHEMA = "vanguarr.judge.export.v1"
@@ -859,6 +859,9 @@ def main(argv: list[str] | None = None) -> int:
                 ],
                 bootstrap_samples=max(0, int(args.bootstrap_samples)),
             )
+        except V041ReplayRefused as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         except Exception as exc:
             print(f"V-041 replay failed: {exc}", file=sys.stderr)
             return 1
