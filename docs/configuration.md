@@ -95,7 +95,7 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `GLOBAL_EXCLUSIONS` | `No Horror,No Reality TV` | Global guardrails applied to every decision |
-| `SCORING_VERSION` | `baseline` | Production ranking variant: `baseline` keeps today's scoring for every media type; `v040_movies_part3` ranks movies from the six V-040 candidate sources with equal weights and keeps today's scoring for shows. Default unchanged until switched. |
+| `SCORING_VERSION` | `baseline` | Production ranking variant: `baseline` keeps today's scoring for every media type; `v040_movies_part3` ranks movies from the six V-040 candidate sources with equal weights and keeps today's scoring for shows; `v041_recipe` selects the V-041 equal-weight six-signal recipe for movies and shows ranked apart (default unchanged until switched). |
 | `REQUEST_THRESHOLD` | `0.72` | Minimum hybrid confidence required to request |
 | `DECISION_AI_WEIGHT_PERCENT` | `25` | How much the final decision leans on the LLM: 0 is all code, 100 is all AI |
 | `PROFILE_USE_FULL_HISTORY` | `true` | Fetch all available playback history for profile rebuilds, decision runs and suggestions |

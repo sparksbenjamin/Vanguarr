@@ -100,8 +100,9 @@ Named variants in `app/core/scoring.py`: `step1_genre_vocab`, `step2_history_dec
 `step2_halflife_30`, `step2_halflife_180`, `step3_separate_tastes`,
 `step4_distinctiveness`, `combo_1_2`, `combo_1_2_halflife_30`, `combo_1_2_halflife_180`,
 `combo_1_3`, `combo_1_2_3`, `v040_part3_candidates`, `v040_part4_ranking`,
-`v040_movies_part3` and the six `v040_ablate_<source>` variants (`franchise_cast_theme`,
-`tmdb_recommendations`, `similar_taste_people`, `household`, `popular`, `new`). Combination
+`v040_movies_part3`, `RECIPE` (`v041_recipe`) and the six `v040_ablate_<source>` variants
+(`franchise_cast_theme`, `tmdb_recommendations`, `similar_taste_people`, `household`,
+`popular`, `new`). Combination
 variants are tested to contain the earlier behaviours they build on. A variant replaces
 baseline only where the judge shows a gain, behind the `scoring_version` setting; the default
 stays `baseline` until Ben flips it.
@@ -120,6 +121,19 @@ score in `baseline_deterministic_score`, its baseline breakdown in `baseline_sco
 and the new source provenance/breakdown in `v040_*` fields. Shows are untouched. Optional TMDb
 metadata and MovieLens similarity remain optional; household peers are read from other stored
 profiles locally, never bundled or sent out.
+
+`RECIPE` (registered also as `v041_recipe`) is the V-041 scoring variant implemented in
+`app/core/v041_scoring.py` from the agreed consumed-data contract
+(`.fleet/briefs/V-041-interface.md`): per-person title weights = engagement x
+`(0.25 + 0.75 * 0.5^(age/60 days))`, mood weights = engagement x `0.5^(age/4 days)`, six
+signal groups (content, people, related, household, crowd, mood), each signal standardized
+over the candidate set and clipped at +/-12, each group standardized and clipped at +/-4,
+equal-weight summed, movies and shows ranked apart, both history kinds feeding both lists.
+The recipe consumes library titles, merged viewing events, household events and optional
+TMDb facts; no MovieLens or text embeddings are used, watched/blocked/inaccessible titles
+are excluded, and thin profiles carry the `starter_list` flag. `SCORING_VERSION=v041_recipe`
+is available as an opt-in value with `baseline` still the default; Decision Engine keeps
+today's scoring.
 
 ## V-040 candidate sources (part 3)
 

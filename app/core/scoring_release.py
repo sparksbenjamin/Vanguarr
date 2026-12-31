@@ -124,9 +124,7 @@ def rank_candidates_for_version(
     scoring_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     version = str(scoring_version or DEFAULT_SCORING_VERSION).strip().lower()
-    if version not in PRODUCTION_SCORING_VERSIONS:
-        version = DEFAULT_SCORING_VERSION
-    if version == DEFAULT_SCORING_VERSION:
+    if version != V040_MOVIES_SCORING_VERSION:
         return VanguarrService._rank_candidate_pool(
             candidates,
             profile_summary=profile_summary,

@@ -16,10 +16,11 @@ DATA_DIR = BASE_DIR / "data"
 DEFAULT_PROFILES_DIR = DATA_DIR / "profiles"
 DEFAULT_LOGS_DIR = DATA_DIR / "logs"
 DEFAULT_LOG_FILE = DEFAULT_LOGS_DIR / "vanguarr.log"
-PRODUCTION_SCORING_VERSIONS = ("baseline", "v040_movies_part3")
+PRODUCTION_SCORING_VERSIONS = ("baseline", "v040_movies_part3", "v041_recipe")
 SCORING_VERSION_OPTIONS = (
     ("baseline", "Baseline (current production scoring)"),
     ("v040_movies_part3", "V-040 part 3 for movies, current scoring for shows"),
+    ("v041_recipe", "V-041 RECIPE (movies and shows apart, equal-weight signals)"),
 )
 
 

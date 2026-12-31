@@ -36,6 +36,10 @@ from app.core.scoring_release import (
     rank_first_release_candidates,
     rank_first_release_candidates_default,
 )
+from app.core.v041_scoring import (
+    rank_recipe_default,
+    score_recipe_for_judge_context,
+)
 from app.core.services import VanguarrService
 
 
@@ -381,6 +385,19 @@ VARIANTS: dict[str, ScoringVariant] = {
         rank_with_context=rank_first_release_candidates,
     ),
 }
+
+for _recipe_name in ("RECIPE", "v041_recipe"):
+    VARIANTS[_recipe_name] = ScoringVariant(
+        name=_recipe_name,
+        description=(
+            "V-041 RECIPE: equal-weight six-group recipe (content, people, related, household, "
+            "crowd, mood) with engagement x decay title weights, movies and shows ranked apart; "
+            "delta remaining sources: no MovieLens, no text embeddings."
+        ),
+        build_profile=baseline_build_profile,
+        rank_candidates=rank_recipe_default,
+        rank_with_context=score_recipe_for_judge_context,
+    )
 
 for _ablation_source in CANDIDATE_SOURCES:
     _ablation_default, _ablation_context = make_part3_ablation_ranker(_ablation_source)
