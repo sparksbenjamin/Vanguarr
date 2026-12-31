@@ -278,7 +278,7 @@ public sealed class VanguarrSuggestionCatalogService
             return false;
         }
 
-        if (item.LocationType != LocationType.FileSystem)
+        if (item.LocationType != LocationType.FileSystem && item.LocationType != LocationType.Remote)
         {
             return false;
         }
