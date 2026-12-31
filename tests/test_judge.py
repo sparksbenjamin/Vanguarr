@@ -200,6 +200,21 @@ def test_evaluate_export_rejects_unknown_variant() -> None:
         evaluate_export(_synthetic_household(), variant_names=["not-a-variant"])
 
 
+def test_evaluate_export_compares_named_step_variant_with_baseline() -> None:
+    report = evaluate_export(
+        _synthetic_household(),
+        variant_names=["baseline", "step1_genre_vocab"],
+    )
+
+    assert list(report["variants"]) == ["baseline", "step1_genre_vocab"]
+    assert report["variants"]["step1_genre_vocab"]["summary"]["hidden_total"] == report[
+        "variants"
+    ]["baseline"]["summary"]["hidden_total"]
+    assert report["variants"]["step1_genre_vocab"]["users"]["alex"]["14d"]["overall"][
+        "recall@20"
+    ] is not None
+
+
 def test_list_metrics_recall_ndcg_mrr_variety_and_score_spread() -> None:
     ranked = [
         ({"media_type": "movie", "title": "Hidden Hit", "genres": ["Drama"], "media_id": 1}, 0.90),
