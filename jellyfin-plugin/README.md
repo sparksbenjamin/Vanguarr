@@ -48,6 +48,15 @@ For the actual install and setup steps, use the guide here:
 
 * [Jellyfin Plugin Setup](../docs/jellyfin-plugin.md)
 
+## 🧭 Which Build Is For Which Jellyfin Server
+
+The plugin is built once per Jellyfin line from the same source. Install the zip that matches your server:
+
+* **Jellyfin 10.11** (`net9.0` build, `targetAbi` `10.11.0`): `vanguarr-<plugin version>-jf10.11.zip`
+* **Jellyfin 12.3** (`net10.0` build, `targetAbi` `12.3.0`): `vanguarr-<plugin version>-jf12.3.zip`
+
+Each zip holds only that build's `Vanguarr.dll`. A Jellyfin 12.3 server also accepts the 10.11 catalog entry, because an entry fits every server at or above its `targetAbi`; Jellyfin then installs the highest plugin version that fits, which is the 12.3 build.
+
 ## 🧩 What You Get
 
 The plugin currently gives Jellyfin two native recommendation surfaces:
@@ -102,11 +111,13 @@ The plugin repo metadata and package files live under:
 * [`dist/`](dist)
 * [`Vanguarr/`](Vanguarr)
 
-To rebuild the package locally:
+To rebuild the packages locally:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\jellyfin-plugin\package.ps1
 ```
+
+That builds both Jellyfin versions and writes one zip per version, printing the `targetAbi`, plugin version and MD5 checksum for each.
 
 </details>
 
