@@ -269,6 +269,17 @@ feedback: how many started titles had been on a shown list before, plus the last
 (`POST /api/settings/v041-lists/run` starts one). While the recipe version is not active the
 path does nothing.
 
+One owner of both list tables: while the recipe is the active scoring version and the first
+fill is complete, every trigger that would refresh suggestions or the Stremio catalog
+(Suggested For You from the dashboard, manifest action, webhook or after Library Sync /
+Profile Architect, the 05:30 Stremio cron, the Stremio action) calls this recipe refresh
+instead - for that person or everyone, with no model calls. Overlapping triggers collapse:
+a trigger for people already covered by the run in progress is answered without a second
+run, other people queue one follow-up pass, and an all-users trigger queues one all-users
+pass. While the first fill is incomplete the older suggestion path keeps working. Switching
+`SCORING_VERSION` to `v041_recipe` refreshes the lists right away; switching back to
+`baseline` rebuilds suggestions and Stremio catalogs with today's path.
+
 The first fill gates the switch: until every library title has its TMDb facts and every session
 has its Jellyfin item details (runtime and show), the refresh returns `waiting`, keeps today's
 lists in place and the settings page shows a "V-041 First Fill In Progress" note with the

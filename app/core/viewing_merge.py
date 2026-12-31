@@ -14,6 +14,7 @@ within +/-24 hours of its LastPlayedDate.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Any
@@ -38,6 +39,7 @@ from app.core.viewing_record import normalize_item_id
 logger = logging.getLogger("vanguarr.v041")
 
 DEDUPE_WINDOW_SECONDS = 24 * 3600
+ACCESS_MAX_CONCURRENT_USERS = 3
 
 
 def _settings_of(service: Any) -> Any:
@@ -425,6 +427,7 @@ async def build_library_access(
     access: dict[str, list[str] | None] = {}
     rating_index: dict[str, int | None] | None = None
     server_country: str | None = None
+    valid_users: list[tuple[str, dict[str, Any] | None, str]] = []
     for name in names:
         entry = entries.get(name)
         user_id = normalize_item_id(entry.get("Id")) if entry is not None else ""
@@ -432,15 +435,37 @@ async def build_library_access(
             diag.setdefault("access_errors", []).append(f"{name}: no Jellyfin user")
             access[name] = []
             continue
-        limit = await parental.resolve_user_limit(jf_client, entry or {})
-        if limit is None:
+        valid_users.append((name, entry, user_id))
+
+    semaphore = asyncio.Semaphore(ACCESS_MAX_CONCURRENT_USERS)
+
+    async def load_user(
+        name: str,
+        entry: dict[str, Any] | None,
+        user_id: str,
+    ) -> tuple[str, dict[str, Any] | None, list[str] | None, str]:
+        async with semaphore:
+            limit = await parental.resolve_user_limit(jf_client, entry or {})
+            if limit is None:
+                return name, None, None, "policy"
+            try:
+                item_ids = await jf_client.get_user_library_item_ids(user_id)
+            except (ClientConfigError, ExternalServiceError) as exc:
+                return name, None, None, f"access: {str(exc)[:160]}"
+            return name, limit, list(item_ids), ""
+
+    loaded = await asyncio.gather(
+        *(load_user(name, entry, user_id) for name, entry, user_id in valid_users)
+    )
+    for name, limit, item_ids, error in loaded:
+        if error == "policy":
             diag.setdefault("parental_policy_errors", []).append(name)
             access[name] = []
             continue
-        try:
-            item_ids = await jf_client.get_user_library_item_ids(user_id)
-        except (ClientConfigError, ExternalServiceError) as exc:
-            diag.setdefault("access_errors", []).append(f"{name}: {str(exc)[:160]}")
+        if error or item_ids is None or limit is None:
+            diag.setdefault("access_errors", []).append(
+                f"{name}: {error.removeprefix('access: ')}"
+            )
             access[name] = []
             continue
         keys: set[str] = set()
@@ -460,7 +485,7 @@ async def build_library_access(
             access[name] = kept
         else:
             access[name] = sorted(keys)
-    return access
+    return {name: access.get(name, []) for name in names}
 
 
 def _global_exclusion_terms(settings: Any) -> list[str]:
