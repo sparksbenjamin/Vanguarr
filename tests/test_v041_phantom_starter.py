@@ -1,6 +1,11 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.db import Base
+from app.core.settings import Settings
 from app.core.v041_phantom import (
     filter_phantom_history_items,
     is_phantom_history_item,
@@ -209,6 +214,70 @@ def test_service_phantom_filter_keeps_phantom_with_local_session() -> None:
         [PHANTOM_LIVE_ITEM],
     )
     assert filtered_with_session == [PHANTOM_LIVE_ITEM]
+
+
+def test_profile_architect_history_fetch_drops_live_phantom_for_both_accounts(tmp_path) -> None:
+    import asyncio
+
+    class FakeMediaServer:
+        async def list_users(self):
+            return [
+                {"Id": "user-alice", "Name": "alice"},
+                {"Id": "user-bob", "Name": "bob"},
+            ]
+
+        async def get_playback_history(self, user_id, limit=None):
+            return [dict(PHANTOM_LIVE_ITEM, Id=f"gelato-{user_id}")]
+
+        async def get_favorite_items(self, user_id, limit=None):
+            return []
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(
+        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    Base.metadata.create_all(bind=engine)
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        suggestions_enabled=False,
+        profile_llm_enrichment_enabled=False,
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=FakeMediaServer(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+    seen_histories: dict[str, list[dict]] = {}
+
+    async def fake_compose(username, history, **_kwargs):
+        seen_histories[username] = list(history)
+        return (
+            {
+                "username": username,
+                "profile_state": "ready",
+                "history_count": len(history),
+                "top_titles": [],
+                "summary_block": "No plays yet.",
+            },
+            [],
+        )
+
+    service._compose_profile_payload = fake_compose  # type: ignore[method-assign]
+
+    result = asyncio.run(service.run_profile_architect())
+    assert result["status"] == "success"
+    assert seen_histories == {"alice": [], "bob": []}
+    for username in ("alice", "bob"):
+        payload = service.profile_store.read_payload(username)
+        assert payload["profile_state"] == "ready"
+        assert payload["history_count"] == 0
+        assert payload["top_titles"] == []
 
 
 def test_starter_list_is_20_movies_20_shows_labelled_and_respects_limits() -> None:

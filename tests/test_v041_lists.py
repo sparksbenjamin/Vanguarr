@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from zoneinfo import ZoneInfo
 
 from app.api.base import ExternalServiceError
-from app.core import v041_lists, viewing_record
+from app.core import v041_lists, v041_scoring, viewing_record
 from app.core.db import Base
 from app.core.models import (
     LibraryMedia,
@@ -164,7 +164,7 @@ def fake_scorer(result_by_type: dict[str, list[dict]]):
 # Refresh guards
 
 
-def test_list_refresh_skips_without_the_recipe_version_or_module(tmp_path) -> None:
+def test_list_refresh_skips_without_the_recipe_version_or_module(tmp_path, monkeypatch) -> None:
     default = Harness(tmp_path / "default", recipe=False)
     default.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
     result = asyncio.run(default.service.run_v041_lists())
@@ -172,9 +172,10 @@ def test_list_refresh_skips_without_the_recipe_version_or_module(tmp_path) -> No
     with default.session_factory() as session:
         assert list(session.scalars(select(TaskRun))) == []
 
-    # Recipe version set, but the scoring module is not in this build: skip without writing.
+    # Recipe version set, but the scoring module is not available: skip without writing.
     harness = Harness(tmp_path / "no-module")
     harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
+    monkeypatch.setattr(v041_lists, "_default_scorer", lambda: None)
     result = asyncio.run(harness.service.run_v041_lists())
     assert result["status"] == "skipped"
     assert "not available" in result["summary"]
@@ -268,6 +269,82 @@ def test_refresh_writes_snapshots_and_records_scoring_version(tmp_path) -> None:
         assert len(list(session.scalars(select(SuggestedMedia).where(SuggestedMedia.username == "alice")))) == 2
         impressions = list(session.scalars(select(ListImpression).where(ListImpression.username == "alice")))
     assert {row.list_key: row.times_shown for row in impressions}["suggested_movies"] == 2
+
+
+def test_refresh_uses_real_v041_scoring_for_recipe_and_starter_profiles(tmp_path) -> None:
+    harness = Harness(tmp_path, suggestions_limit=20)
+    assert v041_lists._default_scorer() is v041_scoring.score_recipe
+    item_ids = [
+        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "cccccccc-cccc-cccc-cccc-cccccccccccc",
+        "dddddddd-dddd-dddd-dddd-dddddddddddd",
+        "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+    ]
+    harness.add_library_item(item_ids[0], title="The Matrix", tmdb_id=603, genres=["Action"])
+    harness.add_library_item(item_ids[1], title="Heat", tmdb_id=949, genres=["Crime"], on_demand=True)
+    harness.add_library_item(item_ids[2], title="Arrival", tmdb_id=100, genres=["Sci-Fi"])
+    harness.add_library_item(item_ids[3], title="Unwatched Film", tmdb_id=101, genres=["Drama"])
+    harness.add_library_item(item_ids[4], title="Breaking Bad", media_type="tv", tmdb_id=1396, genres=["Crime"])
+    harness.add_library_item(item_ids[5], title="The Good Place", media_type="tv", tmdb_id=1397, genres=["Comedy"])
+    harness.jf.user_items[ALICE_ID] = list(item_ids)
+    harness.jf.user_items[BOB_ID] = list(item_ids)
+
+    # Alice has 3 really watched titles, so the real RECIPE scoring branch runs.
+    for index, item_id in enumerate(item_ids[:3], start=1):
+        harness.add_session(
+            source_key=f"pr:{index}",
+            username="alice",
+            item_id=item_id,
+            title=("The Matrix", "Heat", "Arrival")[index - 1],
+            runtime_seconds=7200,
+        )
+
+    # Bob has one real watched title (so his history is fetched) plus the exact live phantom
+    # shape in Jellyfin history: Played=true, PlayCount=0, LastPlayedDate=null, no session. The
+    # phantom must not mark Heat watched; Bob is still thin and gets the starter list, and Heat
+    # can be suggested.
+    harness.add_session(
+        source_key="pr:bob-1",
+        username="bob",
+        item_id=item_ids[2],
+        title="Arrival",
+        runtime_seconds=7200,
+    )
+    harness.jf.history[BOB_ID] = [
+        {
+            "Id": item_ids[1],
+            "Name": "Heat",
+            "Type": "Movie",
+            "UserData": {"Played": True, "PlayCount": 0, "LastPlayedDate": None},
+        }
+    ]
+
+    result = asyncio.run(v041_lists.refresh_v041_lists(harness.service, trigger="test"))
+    assert result["status"] == "success"
+    assert result["detail"]["diagnostics"]["history_phantom"] == 1
+
+    with harness.session_factory() as session:
+        alice_rows = list(session.scalars(select(SuggestedMedia).where(SuggestedMedia.username == "alice")))
+        bob_rows = list(session.scalars(select(SuggestedMedia).where(SuggestedMedia.username == "bob")))
+        impressions = list(session.scalars(select(ListImpression).where(ListImpression.username == "bob")))
+
+    alice_titles = {row.title for row in alice_rows}
+    assert alice_titles == {"Unwatched Film", "Breaking Bad", "The Good Place"}
+    assert "The Matrix" not in alice_titles and "Heat" not in alice_titles
+    assert all(json.loads(row.payload_json)["recipe"]["label"] == "recipe" for row in alice_rows)
+    assert all("group_contributions" in json.loads(row.payload_json)["recipe"] for row in alice_rows)
+
+    bob_titles = {row.title for row in bob_rows}
+    assert {"Unwatched Film", "Breaking Bad", "The Good Place"}.issubset(bob_titles)
+    assert "Heat" in bob_titles  # phantom is not a play, so it stays suggestable
+    assert "Arrival" not in bob_titles  # Bob's one real play is still excluded
+    assert {"movie", "tv"} == {row.media_type for row in bob_rows}
+    assert all(json.loads(row.payload_json)["recipe"]["label"] == "starter" for row in bob_rows)
+    assert all("starter_components" in json.loads(row.payload_json)["recipe"] for row in bob_rows)
+    assert all(row.scoring_version == "v041_recipe" for row in impressions)
+    assert {"suggested_movies", "suggested_shows"}.issubset({row.list_key for row in impressions})
 
 
 def test_stremio_part_is_skipped_when_the_catalog_is_disabled(tmp_path) -> None:
