@@ -70,6 +70,20 @@ def normalize_jellyfin_user_id(value: str | None) -> str | None:
 
 
 class VanguarrService:
+    # Fields the library sync asks Jellyfin for today. A stored row whose payload lacks one of
+    # these (but the fresh item now carries it) is rewritten once, so upgraded installs pick up
+    # newly requested fields such as DateCreated.
+    LIBRARY_REQUESTED_FIELDS = (
+        "Overview",
+        "Genres",
+        "CommunityRating",
+        "ProviderIds",
+        "ProductionYear",
+        "PremiereDate",
+        "DateCreated",
+        "Path",
+    )
+
     def __init__(
         self,
         *,
@@ -3923,6 +3937,9 @@ class VanguarrService:
                             current_fingerprint != str(payload["content_fingerprint"])
                             or row.state != "available"
                             or bool(row.on_demand) != bool(payload.get("on_demand"))
+                            or self._stored_payload_lacks_requested_fields(
+                                row.payload_json, payload["payload_json"]
+                            )
                         ):
                             updated += 1
                             material_changes += 1
@@ -9340,6 +9357,7 @@ class VanguarrService:
             "tmdb_id": cls._coerce_int(external_ids.get("tmdb")),
             "tvdb_id": cls._coerce_int(external_ids.get("tvdb")),
             "imdb_id": str(external_ids.get("imdb") or "").strip() or None,
+            "library_added_at": str(candidate.get("library_added_at") or ""),
             "payload_json": json.dumps(item, ensure_ascii=True),
         }
         payload["content_fingerprint"] = cls._build_library_content_fingerprint(payload)
@@ -9359,8 +9377,35 @@ class VanguarrService:
             "tmdb_id": payload.get("tmdb_id"),
             "tvdb_id": payload.get("tvdb_id"),
             "imdb_id": payload.get("imdb_id"),
+            "library_added_at": str(payload.get("library_added_at") or ""),
         }
         return cls._stable_json_fingerprint(fingerprint_payload)
+
+    @classmethod
+    def _stored_payload_lacks_requested_fields(cls, stored_payload_json: Any, fresh_payload_json: Any) -> bool:
+        """True when the fresh item has a requested field that the stored payload does not.
+
+        The fresh item comes from a fetch that asked for LIBRARY_REQUESTED_FIELDS, so a field
+        present there and missing from the stored payload means the row predates that request.
+        Fields Jellyfin omits (because the item has none) are absent from both and never trigger
+        a rewrite, so each upgraded row is rewritten once and then stays unchanged.
+        """
+        try:
+            fresh = json.loads(fresh_payload_json) if isinstance(fresh_payload_json, str) else fresh_payload_json
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(fresh, dict):
+            return False
+        try:
+            stored = json.loads(stored_payload_json) if isinstance(stored_payload_json, str) else stored_payload_json
+        except (TypeError, ValueError):
+            return True
+        if not isinstance(stored, dict):
+            return True
+        return any(
+            field in fresh and field not in stored
+            for field in cls.LIBRARY_REQUESTED_FIELDS
+        )
 
     @staticmethod
     def _normalize_library_folder(item: dict[str, Any]) -> dict[str, Any] | None:
