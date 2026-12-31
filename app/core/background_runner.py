@@ -274,6 +274,22 @@ class BackgroundEngineRunner:
         )
         return True, f"{label} started in the background for {target_label}."
 
+    def _continue_viewing_record_import(self, result: Any) -> None:
+        """Keep running the Playback Reporting import by itself until it has caught up."""
+        detail = (result or {}).get("detail") if isinstance(result, dict) else None
+        if not isinstance(detail, dict) or not detail.get("import_pending"):
+            return
+        try:
+            from app.core import viewing_record
+
+            if not viewing_record.import_pending(self.service):
+                return
+        except Exception:  # noqa: BLE001 - a failed check must not break the runner
+            return
+        started, _message = self.launch_viewing_record(source="import_chain")
+        if started:
+            logger.info("Playback Reporting import has more rows; another background pass is queued.")
+
     def _handle_completion(self, engine_name: str, label: str, task: asyncio.Task[Any]) -> None:
         if self._tasks.get(engine_name) is task:
             self._tasks.pop(engine_name, None)
@@ -292,3 +308,6 @@ class BackgroundEngineRunner:
             logger.info("%s background task finished: %s", label, summary)
         else:
             logger.info("%s background task finished.", label)
+
+        if engine_name == "viewing_record":
+            self._continue_viewing_record_import(result)

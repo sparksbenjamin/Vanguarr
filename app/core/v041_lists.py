@@ -82,10 +82,12 @@ def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
 
     facts_pending = library_facts.count_pending_facts(service, now=now)
     details_pending = viewing_record.count_pending_item_details(service)
+    import_pending = viewing_record.import_pending(service)
     return {
         "facts_pending": facts_pending,
         "details_pending": details_pending,
-        "complete": facts_pending == 0 and details_pending == 0,
+        "import_pending": import_pending,
+        "complete": facts_pending == 0 and details_pending == 0 and not import_pending,
     }
 
 
@@ -103,7 +105,7 @@ def kickoff_fill_if_pending(service: Any, runner: Any) -> list[str]:
         started, _message = runner.launch_library_facts(source="upgrade")
         if started:
             launched.append("library_facts")
-    if fill["details_pending"] and _jellyfin_ready(settings):
+    if (fill["details_pending"] or fill["import_pending"]) and _jellyfin_ready(settings):
         started, _message = runner.launch_viewing_record(source="upgrade")
         if started:
             launched.append("viewing_record")
@@ -168,11 +170,17 @@ async def refresh_v041_lists(
         return {"status": "skipped", "summary": summary}
     fill = fill_status(service, now=now)
     if not fill["complete"]:
+        waiting_reasons: list[str] = []
+        if fill["facts_pending"]:
+            waiting_reasons.append(f"{fill['facts_pending']} library title(s) still need TMDb facts")
+        if fill["details_pending"]:
+            waiting_reasons.append(f"{fill['details_pending']} session(s) still need item details")
+        if fill["import_pending"]:
+            waiting_reasons.append("the Playback Reporting import is still catching up")
         summary = (
             "V-041 lists wait for the first fill to finish: "
-            f"{fill['facts_pending']} library title(s) still need TMDb facts and "
-            f"{fill['details_pending']} session(s) still need item details; "
-            "today's lists stay in place until the fill is complete."
+            + "; ".join(waiting_reasons)
+            + "; today's lists stay in place until the fill is complete."
         )
         logger.info("V-041 list refresh deferred: %s", summary)
         return {"status": "waiting", "summary": summary, "fill": fill}

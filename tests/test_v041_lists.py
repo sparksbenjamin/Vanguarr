@@ -19,6 +19,7 @@ from app.core.models import (
     StremioCatalogItem,
     SuggestedMedia,
     TaskRun,
+    ViewingRecordState,
 )
 from app.core.scheduler import EngineScheduler
 from app.core.services import VanguarrService
@@ -130,6 +131,13 @@ class Harness:
 
         now = datetime(2026, 1, 1, 0, 0, 0)
         with self.session_factory() as session:
+            state = session.get(ViewingRecordState, viewing_record.PLUGIN_IMPORT_KEY)
+            if state is None:
+                session.add(
+                    ViewingRecordState(key=viewing_record.PLUGIN_IMPORT_KEY, value="complete")
+                )
+            else:
+                state.value = "complete"
             for row in session.scalars(select(LibraryMedia)):
                 key = v041_title_key(row.media_type, row.tmdb_id, row.title)
                 if session.scalar(select(LibraryFact).where(LibraryFact.title_key == key)) is not None:
@@ -146,6 +154,15 @@ class Harness:
                         refresh_after=datetime(2099, 1, 1, 0, 0, 0),
                     )
                 )
+            session.commit()
+
+    def set_import_state(self, value: str) -> None:
+        with self.session_factory() as session:
+            state = session.get(ViewingRecordState, viewing_record.PLUGIN_IMPORT_KEY)
+            if state is None:
+                session.add(ViewingRecordState(key=viewing_record.PLUGIN_IMPORT_KEY, value=value))
+            else:
+                state.value = value
             session.commit()
 
     def add_session(self, *, source_key: str, username: str = "alice", item_id: str, **overrides) -> None:
@@ -509,13 +526,19 @@ def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
     harness = Harness(tmp_path)
     harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
     harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
+    harness.set_import_state("complete")
     harness.add_session(source_key="pr:1", item_id=MOVIE_OWNED)
     scorer = fake_scorer({"movie": [{"title_key": "movie:603", "title": "The Matrix", "score": 1.0, "rank": 1}]})
 
     waiting = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer, trigger="test"))
     assert waiting["status"] == "waiting"
     assert "1 library title(s) still need TMDb facts" in waiting["summary"]
-    assert waiting["fill"] == {"facts_pending": 1, "details_pending": 0, "complete": False}
+    assert waiting["fill"] == {
+        "facts_pending": 1,
+        "details_pending": 0,
+        "import_pending": False,
+        "complete": False,
+    }
     assert scorer.calls == []
     with harness.session_factory() as session:
         assert list(session.scalars(select(SuggestedMedia))) == []
@@ -538,7 +561,79 @@ def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
     assert done["status"] == "success"
     assert {call["username"] for call in scorer.calls} == {"alice", "bob"}
     snapshot = harness.service.get_v041_lists_snapshot()
-    assert snapshot["fill"] == {"facts_pending": 0, "details_pending": 0, "complete": True}
+    assert snapshot["fill"] == {
+        "facts_pending": 0,
+        "details_pending": 0,
+        "import_pending": False,
+        "complete": True,
+    }
+
+
+def test_list_refresh_unblocks_after_deleted_item_details_are_marked_not_found(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
+    harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
+    harness.jf.items = {}  # Jellyfin no longer returns the session's item
+    harness.add_session(source_key="pr:gone", item_id=MOVIE_OWNED, runtime_seconds=None)
+    harness.complete_fill()
+    scorer = fake_scorer({"movie": [{"title_key": "movie:603", "title": "The Matrix", "score": 1.0, "rank": 1}]})
+
+    waiting = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
+    assert waiting["status"] == "waiting"
+    assert "1 session(s) still need item details" in waiting["summary"]
+
+    # The viewing-record sync marks the vanished item not-found (runtime 0), not a permanent
+    # NULL: the first fill completes and the refresh is no longer held back.
+    viewing_record_result = asyncio.run(harness.service.run_viewing_record(trigger_source="test"))
+    assert viewing_record_result["status"] in {"success", "partial"}
+    assert harness.service.get_v041_fill_status()["details_pending"] == 0
+
+    done = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
+    assert done["status"] == "success"
+    assert "alice" in {call["username"] for call in scorer.calls}
+
+
+def test_list_refresh_waits_while_playback_reporting_import_is_pending(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
+    harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
+    harness.add_session(source_key="pr:1", item_id=MOVIE_OWNED)
+    harness.complete_fill()
+    scorer = fake_scorer({"movie": [{"title_key": "movie:603", "title": "The Matrix", "score": 1.0, "rank": 1}]})
+
+    # The capped Playback Reporting import has rows left: the fill counts the not-yet-imported
+    # sessions as pending and the lists stay on today's scoring.
+    with harness.session_factory() as session:
+        state = session.get(ViewingRecordState, viewing_record.PLUGIN_IMPORT_KEY)
+        state.value = "pending"
+        session.commit()
+    waiting = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
+    assert waiting["status"] == "waiting"
+    assert "the Playback Reporting import is still catching up" in waiting["summary"]
+    assert waiting["fill"]["import_pending"] is True
+    assert waiting["fill"]["complete"] is False
+    assert scorer.calls == []
+
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.launched: list[tuple[str, str]] = []
+
+        def launch_viewing_record(self, *, source: str = "manual"):
+            self.launched.append(("viewing_record", source))
+            return True, "queued"
+
+    runner = FakeRunner()
+    assert v041_lists.kickoff_fill_if_pending(harness.service, runner) == ["viewing_record"]
+    assert runner.launched == [("viewing_record", "upgrade")]
+
+    # Import caught up: the refresh runs.
+    with harness.session_factory() as session:
+        state = session.get(ViewingRecordState, viewing_record.PLUGIN_IMPORT_KEY)
+        state.value = "complete"
+        session.commit()
+    done = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
+    assert done["status"] == "success"
+    assert {call["username"] for call in scorer.calls} == {"alice", "bob"}
 
 
 def test_kickoff_launches_first_fill_work_only_when_sources_are_ready(tmp_path) -> None:
@@ -584,11 +679,19 @@ def test_settings_page_shows_the_first_fill_note_while_pending(tmp_path) -> None
     import app.main as main_module
 
     with TestClient(main_module.app) as client:
+        service = main_module.app.state.vanguarr
+        with service.session_scope() as session:
+            state = session.get(ViewingRecordState, viewing_record.PLUGIN_IMPORT_KEY)
+            if state is not None:
+                state.value = "complete"
+            else:
+                session.add(
+                    ViewingRecordState(key=viewing_record.PLUGIN_IMPORT_KEY, value="complete")
+                )
         page = client.get("/settings/scheduling")
         assert page.status_code == 200
         assert "data-v041-fill-note" not in page.text
 
-        service = main_module.app.state.vanguarr
         item_id = "ffffffff-ffff-ffff-ffff-fffffffffff1"
         try:
             with service.session_scope() as session:

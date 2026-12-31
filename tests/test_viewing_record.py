@@ -463,6 +463,145 @@ def test_item_details_backfill_fills_every_pending_item_in_one_run(tmp_path) -> 
     assert all(len(batch) <= 50 for batch in harness.jf.item_calls)
 
 
+def test_absent_item_ids_are_marked_not_found_so_the_fill_completes(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    present = "eeeeeeee-eeee-eeee-eeee-000000000001"
+    present2 = "eeeeeeee-eeee-eeee-eeee-000000000002"
+    deleted = "eeeeeeee-eeee-eeee-eeee-000000000003"
+    with harness.session_factory() as session:
+        for index, item_id in enumerate((present, present2, deleted)):
+            session.add(
+                PlaybackSession(
+                    source="playback_reporting",
+                    source_key=f"pr:absent:{index}",
+                    username="alice",
+                    item_id=item_id,
+                    item_type="Movie",
+                    kind="movie",
+                    title=f"Film {index}",
+                    started_at=datetime(2026, 12, 30, 20, 0, 0),
+                    duration_seconds=3600,
+                )
+            )
+        session.commit()
+    # Jellyfin only returns two of the three items; the third was deleted from the server.
+    harness.jf.items[present] = item_detail(present, runtime=7200)
+    harness.jf.items[present2] = item_detail(present2, runtime=5400)
+    assert viewing_record.count_pending_item_details(harness.service) == 3
+
+    result = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert result["status"] == "success"
+    rows = {row.item_id: row for row in harness.rows(PlaybackSession)}
+    assert rows[present].runtime_seconds == 7200
+    assert rows[present2].runtime_seconds == 5400
+    assert rows[deleted].runtime_seconds == 0  # not-found marker, not a permanent NULL
+    assert viewing_record.count_pending_item_details(harness.service) == 0
+    assert harness.service.get_v041_fill_status()["details_pending"] == 0
+
+
+def test_all_absent_and_mixed_batches_both_reach_fill_completion(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    total = 120  # batches of 50: mixed, then all absent, then mixed
+    ids = [f"eeeeeeee-eeee-eeee-eeee-{index:012d}" for index in range(total)]
+    with harness.session_factory() as session:
+        for index, item_id in enumerate(ids):
+            session.add(
+                PlaybackSession(
+                    source="playback_reporting",
+                    source_key=f"pr:batch:{index}",
+                    username="alice",
+                    item_id=item_id,
+                    item_type="Movie",
+                    kind="movie",
+                    title=f"Film {index}",
+                    started_at=datetime(2026, 12, 30, 20, 0, 0),
+                    duration_seconds=3600,
+                )
+            )
+        session.commit()
+    present_ids = set(ids[:45]) | set(ids[100:])  # 5 absent in batch 1, all 50 absent in batch 2
+    for item_id in present_ids:
+        harness.jf.items[item_id] = item_detail(item_id, runtime=6000)
+
+    result = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert result["status"] == "success"
+    assert len(harness.jf.item_calls) == 3
+    rows = {row.item_id: row for row in harness.rows(PlaybackSession)}
+    assert all(rows[i].runtime_seconds == 6000 for i in present_ids)
+    assert all(rows[i].runtime_seconds == 0 for i in ids if i not in present_ids)
+    assert viewing_record.count_pending_item_details(harness.service) == 0
+    assert harness.service.get_v041_fill_status()["details_pending"] == 0
+
+
+def test_capped_import_is_pending_until_the_import_catches_up(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(viewing_record, "PLUGIN_PAGE_SIZE", 2)
+    monkeypatch.setattr(viewing_record, "MAX_PLUGIN_ROWS_PER_RUN", 2)
+    harness = Harness(tmp_path)
+    for rowid in range(1, 6):  # 5 rows: 2 + 2 capped, then a short page finishes it
+        harness.jf.plugin_rows.append(plugin_row(rowid))
+
+    # Missing import state counts as pending (fail closed until a pass confirms it).
+    assert viewing_record.import_pending(harness.service) is True
+
+    first = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert first["status"] == "success"
+    assert first["detail"]["plugin"]["imported"] == 2
+    assert first["detail"]["import_pending"] is True
+    assert "More Playback Reporting rows remain" in first["summary"]
+    assert viewing_record.import_pending(harness.service) is True
+
+    second = harness.run(datetime(2026, 12, 31, 12, 5, 0))
+    assert second["detail"]["plugin"]["imported"] == 2
+    assert second["detail"]["import_pending"] is True
+    assert viewing_record.import_pending(harness.service) is True
+
+    third = harness.run(datetime(2026, 12, 31, 12, 10, 0))
+    assert third["detail"]["plugin"]["imported"] == 1
+    assert third["detail"]["import_pending"] is False
+    assert viewing_record.import_pending(harness.service) is False
+    assert len(harness.rows(PlaybackSession)) == 5
+    assert viewing_record.count_pending_item_details(harness.service) == 0
+
+
+def test_background_runner_keeps_importing_by_itself_until_caught_up(tmp_path, monkeypatch) -> None:
+    from app.core.background_runner import BackgroundEngineRunner
+
+    monkeypatch.setattr(viewing_record, "PLUGIN_PAGE_SIZE", 2)
+    monkeypatch.setattr(viewing_record, "MAX_PLUGIN_ROWS_PER_RUN", 2)
+    harness = Harness(tmp_path)
+    for rowid in range(1, 6):
+        harness.jf.plugin_rows.append(plugin_row(rowid))
+
+    async def scenario() -> None:
+        runner = BackgroundEngineRunner(harness.service)
+        started, _message = runner.launch_viewing_record(source="test")
+        assert started
+        for _ in range(200):
+            task = runner._tasks.get("viewing_record")
+            if task is None:
+                await asyncio.sleep(0.01)
+                if not viewing_record.import_pending(harness.service):
+                    break
+                continue
+            await task
+            await asyncio.sleep(0)
+
+    asyncio.run(scenario())
+    assert viewing_record.import_pending(harness.service) is False
+    assert len(harness.rows(PlaybackSession)) == 5
+    # Three passes were chained by the runner itself (2 + 2 + 1 rows), then it stopped.
+    assert len(harness.rows(TaskRun, engine="viewing_record")) == 3
+
+
+def test_fallback_without_playback_reporting_marks_the_import_complete(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.jf.plugin_available = False
+    result = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert result["status"] == "success"
+    assert result["detail"]["import_pending"] is False
+    assert viewing_record.import_pending(harness.service) is False
+
+
 def test_autoplay_chains_are_flagged(tmp_path) -> None:
     harness = Harness(tmp_path, timezone="UTC")
     episodes = {

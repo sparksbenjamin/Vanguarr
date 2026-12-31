@@ -274,7 +274,12 @@ has its Jellyfin item details (runtime and show), the refresh returns `waiting`,
 lists in place and the settings page shows a "V-041 First Fill In Progress" note with the
 remaining counts. Item details backfill to completion in one paced background pass (batches of
 50, saved per batch), so upcoming episodes join their show instead of appearing as their own
-title; an episode whose show cannot be identified is never emitted as a title.
+title; an episode whose show cannot be identified is never emitted as a title. Items Jellyfin
+no longer returns (deleted titles) are marked not-found (`runtime_seconds = 0`) in the same
+batch, so one vanished item cannot hold the first fill open. A Playback Reporting import that
+hit its per-run row cap (4,000 rows) also counts as pending: the fill keeps waiting, and the
+background runner starts the next viewing-record pass by itself until the import has caught up
+with the plugin's history.
 
 ## Parental Limits For Limited Accounts
 

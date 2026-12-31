@@ -47,6 +47,7 @@ PLUGIN_SOURCE = "playback_reporting"
 OWN_SOURCE = "vanguarr"
 PLUGIN_CURSOR_KEY = "playback_reporting_rowid"
 PLUGIN_STATUS_KEY = "playback_reporting_status"
+PLUGIN_IMPORT_KEY = "playback_reporting_import"
 LAST_SOURCE_KEY = "last_source"
 
 PLUGIN_PAGE_SIZE = 500
@@ -207,9 +208,11 @@ def _write_state(session: Session, key: str, value: str) -> None:
 # Playback Reporting plugin import
 
 
-def build_plugin_query(cursor: int, limit: int = PLUGIN_PAGE_SIZE) -> str:
+def build_plugin_query(cursor: int, limit: int | None = None) -> str:
     """Read-only query over the plugin's own PlaybackActivity table; cursor/limit are ints only."""
     safe_cursor = max(0, int(cursor))
+    if limit is None:
+        limit = PLUGIN_PAGE_SIZE
     safe_limit = max(1, min(PLUGIN_PAGE_SIZE, int(limit)))
     return (
         "SELECT rowid AS RowId, DateCreated, UserId, ItemId, ItemType, ItemName, "
@@ -335,6 +338,7 @@ async def _import_playback_reporting(
         "unknown_user": 0,
     }
     fetched = 0
+    exhausted = False
     while fetched < MAX_PLUGIN_ROWS_PER_RUN:
         query = build_plugin_query(cursor)
         try:
@@ -350,6 +354,7 @@ async def _import_playback_reporting(
             raise PluginUnavailable("The Playback Reporting plugin returned an unexpected response.")
         rows, highest_rowid = _plugin_payload_rows(payload, cursor)
         if not rows:
+            exhausted = True
             break
         fetched += len(rows)
         counts["rows_seen"] += len(rows)
@@ -381,8 +386,25 @@ async def _import_playback_reporting(
             _write_state(session, LAST_SOURCE_KEY, PLUGIN_SOURCE)
         cursor = highest_rowid
         if len(rows) < PLUGIN_PAGE_SIZE:
+            exhausted = True
             break
+    # When the per-run cap cut the pass short, rows remain for the next run: record that the
+    # import still has catching up to do so the V-041 first fill keeps counting it as pending
+    # (and the background runner keeps going by itself) until every session is imported.
+    with service.session_scope() as session:
+        _write_state(session, PLUGIN_IMPORT_KEY, "complete" if exhausted else "pending")
     return counts
+
+
+def import_pending(service: Any) -> bool:
+    """True while Playback Reporting sessions are still being imported.
+
+    A missing import state counts as pending (fail closed): the first pass after install or
+    upgrade has to confirm the import has caught up before the fill can complete.
+    """
+    with service.session_scope() as session:
+        state = str(_read_state(session, PLUGIN_IMPORT_KEY) or "").strip().lower()
+    return state != "complete"
 
 
 # ---------------------------------------------------------------------------
@@ -559,19 +581,25 @@ async def _resolve_item_metadata(
         for item in items if isinstance(items, list) else []:
             if isinstance(item, dict):
                 details[normalize_item_id(item.get("Id"))] = item
-        if not details:
-            continue
         with service.session_scope() as session:
             rows = list(
                 session.scalars(
                     select(PlaybackSession).where(
                         PlaybackSession.runtime_seconds.is_(None),
-                        PlaybackSession.item_id.in_(list(details.keys())),
+                        PlaybackSession.item_id.in_(batch),
                     )
                 )
             )
             for row in rows:
-                item = details.get(row.item_id) or {}
+                item = details.get(row.item_id)
+                if item is None:
+                    # Jellyfin no longer returns this item (deleted or gone): mark it not-found
+                    # with the existing 0 runtime marker in this same transaction, so the
+                    # details backlog reaches zero and the V-041 fill can complete. Without
+                    # this, a single vanished item would hold the first-fill gate forever.
+                    row.runtime_seconds = 0
+                    updated += 1
+                    continue
                 ticks = item.get("RunTimeTicks")
                 if isinstance(ticks, (int, float)) and ticks > 0:
                     row.runtime_seconds = int(ticks // TICKS_PER_SECOND)
@@ -1228,6 +1256,8 @@ async def run_viewing_record(
             logger.info("Viewing Record falls back to active sessions: %s", exc)
             with service.session_scope() as session:
                 _write_state(session, PLUGIN_STATUS_KEY, f"unavailable: {str(exc)[:160]}")
+                # No Playback Reporting import to catch up on in fallback mode.
+                _write_state(session, PLUGIN_IMPORT_KEY, "complete")
             recorded = await _record_active_sessions(service, now=current, users=users)
             source_used = OWN_SOURCE
 
@@ -1254,6 +1284,7 @@ async def run_viewing_record(
             except Exception:  # noqa: BLE001 - a list refresh must never fail the viewing sync
                 logger.exception("V-041 list refresh after a finished session failed")
 
+        still_importing = source_used == PLUGIN_SOURCE and import_pending(service)
         detail.update(
             {
                 "source": source_used,
@@ -1263,6 +1294,7 @@ async def run_viewing_record(
                 "autoplay_marked": autoplay,
                 "impressions_linked": linked,
                 "purged": purged,
+                "import_pending": still_importing,
             }
         )
         if source_used == PLUGIN_SOURCE:
@@ -1273,6 +1305,8 @@ async def run_viewing_record(
                 f"{resolved} item detail(s) resolved, {linked} play(s) linked, "
                 f"{purged.get('sessions', 0)} row(s) purged."
             )
+            if still_importing:
+                summary += " More Playback Reporting rows remain: the import continues in the next pass."
         else:
             summary = (
                 f"Playback Reporting plugin not usable; recorded {recorded.get('observed', 0)} active session(s) "
