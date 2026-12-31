@@ -11,6 +11,7 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from app.core.genre_vocab import canonical_genre, canonical_genres
 from app.core.scoring_history import build_full_history_decayed_profile
+from app.core.scoring_tastes import build_separate_tastes_profile, rank_separate_tastes_candidates
 from app.core.services import VanguarrService
 
 
@@ -177,6 +178,14 @@ def step2_history_decay_build_profile(
     return build_full_history_decayed_profile(username, history, hearts)
 
 
+def step3_separate_tastes_build_profile(
+    username: str,
+    history: list[dict[str, Any]],
+    hearts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return build_separate_tastes_profile(username, history, hearts)
+
+
 @dataclass(frozen=True)
 class ScoringVariant:
     name: str
@@ -215,6 +224,15 @@ VARIANTS: dict[str, ScoringVariant] = {
         ),
         build_profile=step2_history_decay_build_profile,
         rank_candidates=baseline_rank_candidates,
+    ),
+    "step3_separate_tastes": ScoringVariant(
+        name="step3_separate_tastes",
+        description=(
+            "Step 3: separate movie and show taste profiles from each side's history, "
+            "falling back to the joint profile when a side has fewer than 3 watched titles."
+        ),
+        build_profile=step3_separate_tastes_build_profile,
+        rank_candidates=rank_separate_tastes_candidates,
     ),
 }
 
