@@ -13,6 +13,7 @@ class TMDbClient(BaseAPIClient):
         super().__init__(None)
         self.settings = settings
         self._details_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._imdb_cache: dict[tuple[str, int], str | None] = {}
         self._cache_signature: tuple[str, str, str, str, str] | None = None
         self._refresh_connection()
 
@@ -36,6 +37,7 @@ class TMDbClient(BaseAPIClient):
         )
         if self._cache_signature != signature:
             self._details_cache.clear()
+            self._imdb_cache.clear()
             self._cache_signature = signature
         return settings
 
@@ -106,6 +108,30 @@ class TMDbClient(BaseAPIClient):
         normalized = self._normalize_details(media_type, payload)
         self._details_cache[key] = normalized
         return normalized
+
+    async def get_imdb_id(self, media_type: str, media_id: int) -> str | None:
+        """Resolve a TMDb id to its IMDb id (``tt…``) using TMDb's external id endpoint."""
+        self._refresh_connection()
+        if not self.enabled:
+            return None
+        if media_type not in {"movie", "tv"}:
+            return None
+
+        key = (media_type, int(media_id))
+        if key in self._imdb_cache:
+            return self._imdb_cache[key]
+
+        payload = await self._request(
+            "GET",
+            f"/{media_type}/{int(media_id)}/external_ids",
+            params=self._auth_params(),
+        )
+        raw_imdb = payload.get("imdb_id") if isinstance(payload, dict) else None
+        imdb_id = str(raw_imdb).strip() if raw_imdb else None
+        if imdb_id and not imdb_id.lower().startswith("tt"):
+            imdb_id = None
+        self._imdb_cache[key] = imdb_id
+        return imdb_id
 
     def _normalize_details(self, media_type: str, payload: Any) -> dict[str, Any]:
         item = payload if isinstance(payload, dict) else {}

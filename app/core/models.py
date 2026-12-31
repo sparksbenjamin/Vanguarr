@@ -206,3 +206,36 @@ class LLMProviderConfig(Base):
     max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     use_for_decision: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     use_for_profile_enrichment: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+
+
+class StremioCatalogItem(Base):
+    """One Gelato-ready Stremio catalog entry produced from a profile's shortlist."""
+
+    __tablename__ = "stremio_catalog_items"
+    __table_args__ = (
+        UniqueConstraint("username", "stremio_type", "imdb_id", name="uq_stremio_catalog_item"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        index=True,
+    )
+    username: Mapped[str] = mapped_column(String(255), index=True)
+    rank: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    stremio_type: Mapped[str] = mapped_column(String(16), index=True)
+    media_type: Mapped[str] = mapped_column(String(16), default="")
+    imdb_id: Mapped[str] = mapped_column(String(32), index=True)
+    tmdb_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    title: Mapped[str] = mapped_column(String(255))
+    overview: Mapped[str] = mapped_column(Text, default="")
+    year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rating: Mapped[float | None] = mapped_column(Float, nullable=True)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    poster_url: Mapped[str] = mapped_column(Text, default="")
+    genres: Mapped[str] = mapped_column(String(255), default="")
+    sources: Mapped[str] = mapped_column(String(255), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")

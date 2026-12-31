@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import delete, desc, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.api import stremio as stremio_catalog
 from app.api.base import ClientConfigError
 from app.api.jellyfin import JellyfinClient
 from app.api.llm import LLMClient
@@ -29,6 +30,7 @@ from app.core.models import (
     RequestedMedia,
     RequestedMediaSupporter,
     SeerWebhookEvent,
+    StremioCatalogItem,
     SuggestedMedia,
     TaskRun,
 )
@@ -3088,6 +3090,355 @@ class VanguarrService:
             "scored": scored,
             "errors": errors,
         }
+
+    # ------------------------------------------------------------------
+    # Stremio / Gelato catalogs
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _candidate_external_ids(candidate: dict[str, Any]) -> dict[str, Any]:
+        external_ids = candidate.get("external_ids")
+        return external_ids if isinstance(external_ids, dict) else {}
+
+    def _candidate_imdb_id(self, candidate: dict[str, Any]) -> str | None:
+        return stremio_catalog.normalize_imdb_id(self._candidate_external_ids(candidate).get("imdb"))
+
+    def _candidate_tmdb_id(self, candidate: dict[str, Any]) -> int | None:
+        tmdb_id = self._coerce_int(self._candidate_external_ids(candidate).get("tmdb"))
+        if tmdb_id is not None:
+            return tmdb_id
+        return self._coerce_int(candidate.get("media_id"))
+
+    async def _resolve_candidate_imdb_id(self, candidate: dict[str, Any]) -> str | None:
+        imdb_id = self._candidate_imdb_id(candidate)
+        if imdb_id:
+            return imdb_id
+        media_type = str(candidate.get("media_type") or "").strip().lower()
+        tmdb_id = self._candidate_tmdb_id(candidate)
+        if tmdb_id is None or media_type not in stremio_catalog.MEDIA_TYPE_TO_STREMIO_TYPE:
+            return None
+        try:
+            resolved = await self.tmdb.get_imdb_id(media_type, tmdb_id)
+        except Exception:
+            logger.warning(
+                "Stremio catalog could not resolve an IMDb id for %s/%s via TMDb.",
+                media_type,
+                tmdb_id,
+                exc_info=True,
+            )
+            return None
+        return stremio_catalog.normalize_imdb_id(resolved)
+
+    @staticmethod
+    def _release_year(value: Any) -> int | None:
+        raw = str(value or "").strip()
+        if len(raw) >= 4 and raw[:4].isdigit():
+            return int(raw[:4])
+        return None
+
+    async def _refresh_stremio_catalog_for_user(self, user: dict[str, Any], *, limit: int) -> dict[str, Any]:
+        current_username = str(user.get("Name") or "unknown")
+        prepared = await self._prepare_decision_candidates_for_user(user, shortlist_limit=limit)
+        candidates = list(prepared.get("shortlisted_candidates") or [])
+        min_score = float(self.settings.stremio_catalog_min_score or 0.0)
+        now = datetime.utcnow()
+        rows: list[StremioCatalogItem] = []
+        seen_imdb_ids: set[tuple[str, str]] = set()
+        skipped_missing_imdb = 0
+        skipped_low_score = 0
+
+        for candidate in candidates:
+            if len(rows) >= limit:
+                break
+            if not isinstance(candidate, dict):
+                continue
+            media_type = str(candidate.get("media_type") or "").strip().lower()
+            stremio_type = stremio_catalog.MEDIA_TYPE_TO_STREMIO_TYPE.get(media_type)
+            title = str(candidate.get("title") or "").strip()
+            if stremio_type is None or not title:
+                continue
+
+            features = candidate.get("recommendation_features")
+            features = features if isinstance(features, dict) else {}
+            confidence = float(features.get("deterministic_score") or 0.0)
+            if confidence < min_score:
+                skipped_low_score += 1
+                continue
+
+            imdb_id = await self._resolve_candidate_imdb_id(candidate)
+            if not imdb_id:
+                skipped_missing_imdb += 1
+                continue
+
+            dedupe_key = (stremio_type, imdb_id)
+            if dedupe_key in seen_imdb_ids:
+                continue
+            seen_imdb_ids.add(dedupe_key)
+
+            genres = [str(genre).strip() for genre in (candidate.get("genres") or []) if str(genre).strip()]
+            sources = [str(source).strip() for source in (candidate.get("sources") or []) if str(source).strip()]
+            rows.append(
+                StremioCatalogItem(
+                    created_at=now,
+                    updated_at=now,
+                    username=current_username,
+                    rank=len(rows) + 1,
+                    stremio_type=stremio_type,
+                    media_type=media_type,
+                    imdb_id=imdb_id,
+                    tmdb_id=self._candidate_tmdb_id(candidate),
+                    title=title,
+                    overview=str(candidate.get("overview") or "").strip(),
+                    year=self._release_year(candidate.get("release_date")),
+                    rating=self._coerce_optional_float(candidate.get("rating")),
+                    confidence=confidence,
+                    poster_url=stremio_catalog.poster_url_for(candidate.get("poster_path"), imdb_id),
+                    genres=",".join(genres[:6]),
+                    sources=",".join(sources[:4]),
+                    payload_json=json.dumps(
+                        {
+                            "media_id": candidate.get("media_id"),
+                            "media_type": media_type,
+                            "release_date": candidate.get("release_date"),
+                            "poster_path": candidate.get("poster_path"),
+                            "deterministic_score": confidence,
+                            "genres": genres,
+                            "sources": sources,
+                        },
+                        ensure_ascii=True,
+                    ),
+                )
+            )
+
+        with self.session_scope() as session:
+            session.execute(delete(StremioCatalogItem).where(StremioCatalogItem.username == current_username))
+            session.add_all(rows)
+            session.commit()
+
+        return {
+            "username": current_username,
+            "stored": len(rows),
+            "skipped_missing_imdb": skipped_missing_imdb,
+            "skipped_low_score": skipped_low_score,
+        }
+
+    async def refresh_stremio_catalogs(self, username: str | None = None) -> dict[str, Any]:
+        """Rebuild the per-profile Stremio catalog snapshots that Gelato imports."""
+        logger.info("Stremio catalog refresh started for target=%s", username or "all-users")
+        with self.session_scope() as session:
+            task = self._start_task(session, "stremio_catalog")
+
+        target_username = str(username or "").strip()
+        refreshed_users: list[str] = []
+        stored = 0
+        skipped_missing_imdb = 0
+        skipped_low_score = 0
+        errors: list[str] = []
+        status = "success"
+        summary = ""
+        total_users = 0
+
+        try:
+            if not self.settings.stremio_catalog_enabled:
+                summary = "Stremio catalog refresh is disabled in runtime settings."
+            else:
+                users = await self.media_server.list_users()
+                if target_username:
+                    users = [user for user in users if str(user.get("Name") or "") == target_username]
+                total_users = len(users)
+                limit = max(1, int(self.settings.stremio_catalog_limit))
+                self._update_task(
+                    task.id,
+                    status="running",
+                    summary=(
+                        f"Preparing Stremio catalog refresh for {target_username}."
+                        if target_username
+                        else f"Preparing Stremio catalog refresh for {total_users} user(s)."
+                    ),
+                    progress_current=0,
+                    progress_total=total_users,
+                    current_label=target_username or "Preparing catalogs",
+                    detail_payload={
+                        "target_username": target_username,
+                        "processed_users": 0,
+                        "total_users": total_users,
+                        "processed_usernames": [],
+                        "stored": 0,
+                        "skipped_missing_imdb": 0,
+                        "skipped_low_score": 0,
+                        "errors": [],
+                    },
+                )
+
+                for index, user in enumerate(users):
+                    current_username = str(user.get("Name") or "unknown")
+                    try:
+                        result = await self._refresh_stremio_catalog_for_user(user, limit=limit)
+                        refreshed_users.append(current_username)
+                        stored += int(result.get("stored") or 0)
+                        skipped_missing_imdb += int(result.get("skipped_missing_imdb") or 0)
+                        skipped_low_score += int(result.get("skipped_low_score") or 0)
+                    except Exception as exc:
+                        logger.exception("Stremio catalog refresh failed for %s.", current_username)
+                        errors.append(f"{current_username}: {exc}")
+                    self._update_task(
+                        task.id,
+                        status="running",
+                        summary=f"Rebuilt Stremio catalog snapshot for {current_username}.",
+                        progress_current=index + 1,
+                        progress_total=total_users,
+                        current_label=current_username,
+                        detail_payload={
+                            "target_username": target_username,
+                            "processed_users": len(refreshed_users),
+                            "total_users": total_users,
+                            "processed_usernames": list(refreshed_users),
+                            "stored": stored,
+                            "skipped_missing_imdb": skipped_missing_imdb,
+                            "skipped_low_score": skipped_low_score,
+                            "errors": list(errors),
+                        },
+                    )
+
+                if not users:
+                    status = "error"
+                    summary = f"No {self.settings.media_server_label} users matched the requested target."
+                elif errors:
+                    status = "partial"
+                    summary = (
+                        f"Refreshed {len(refreshed_users)} Stremio catalog profile(s), stored {stored} title(s), "
+                        f"skipped {skipped_missing_imdb} without an IMDb id, errors {len(errors)}."
+                    )
+                else:
+                    summary = (
+                        f"Refreshed {len(refreshed_users)} Stremio catalog profile(s), stored {stored} title(s), "
+                        f"skipped {skipped_missing_imdb} without an IMDb id."
+                    )
+        except Exception as exc:
+            status = "error"
+            summary = f"Stremio catalog refresh failed: {exc}"
+            errors.append(str(exc))
+
+        self._update_task(
+            task.id,
+            status=status,
+            summary=summary,
+            progress_current=total_users,
+            progress_total=total_users,
+            current_label=target_username or ("Complete" if status == "success" else "Finished"),
+            detail_payload={
+                "target_username": target_username,
+                "processed_users": len(refreshed_users),
+                "total_users": total_users,
+                "processed_usernames": list(refreshed_users),
+                "stored": stored,
+                "skipped_missing_imdb": skipped_missing_imdb,
+                "skipped_low_score": skipped_low_score,
+                "errors": list(errors),
+            },
+            finished=True,
+        )
+
+        logger.info("Stremio catalog refresh finished status=%s summary=%s", status, summary)
+        return {
+            "engine": "stremio_catalog",
+            "status": status,
+            "summary": summary,
+            "refreshed_users": refreshed_users,
+            "stored": stored,
+            "skipped_missing_imdb": skipped_missing_imdb,
+            "skipped_low_score": skipped_low_score,
+            "errors": errors,
+        }
+
+    def stremio_catalog_definitions(self) -> list[dict[str, Any]]:
+        """Return the catalog definitions advertised by the Stremio addon manifest."""
+        with self.session_scope() as session:
+            usernames = list(
+                session.scalars(
+                    select(StremioCatalogItem.username)
+                    .distinct()
+                    .order_by(StremioCatalogItem.username.asc())
+                )
+            )
+        return stremio_catalog.build_catalog_definitions(
+            usernames,
+            include_household=bool(self.settings.stremio_catalog_household_enabled),
+        )
+
+    def stremio_manifest(self, *, version: str) -> dict[str, Any]:
+        """Return the Stremio addon manifest for the current catalog definitions."""
+        return stremio_catalog.build_manifest(
+            version=version,
+            catalog_definitions=self.stremio_catalog_definitions(),
+        )
+
+    @staticmethod
+    def _stremio_item_payload(row: StremioCatalogItem) -> dict[str, Any]:
+        return {
+            "imdb_id": row.imdb_id,
+            "stremio_type": row.stremio_type,
+            "title": row.title,
+            "overview": row.overview,
+            "year": row.year,
+            "rating": row.rating,
+            "confidence": row.confidence,
+            "poster_url": row.poster_url,
+            "genres": row.genres,
+        }
+
+    def stremio_catalog_payload(
+        self,
+        stremio_type: str,
+        catalog_id: str,
+        *,
+        skip: int = 0,
+    ) -> dict[str, Any] | None:
+        """Return the Stremio catalog response for an advertised catalog id.
+
+        Returns ``None`` when the requested catalog is not part of the manifest
+        so HTTP callers can answer 404.
+        """
+        requested_type = str(stremio_type or "").strip().lower()
+        entry = next(
+            (
+                definition
+                for definition in self.stremio_catalog_definitions()
+                if definition["id"] == catalog_id and definition["type"] == requested_type
+            ),
+            None,
+        )
+        if entry is None:
+            return None
+
+        username = entry.get("username")
+        limit = max(1, int(self.settings.stremio_catalog_limit))
+        with self.session_scope() as session:
+            query = select(StremioCatalogItem).where(StremioCatalogItem.stremio_type == requested_type)
+            if username is not None:
+                query = query.where(StremioCatalogItem.username == username).order_by(
+                    StremioCatalogItem.rank.asc()
+                )
+            else:
+                query = query.order_by(
+                    StremioCatalogItem.confidence.desc(),
+                    StremioCatalogItem.rank.asc(),
+                )
+            rows = list(session.scalars(query))
+
+        items = [self._stremio_item_payload(row) for row in rows]
+        if username is None:
+            blended: dict[str, dict[str, Any]] = {}
+            for item in items:
+                existing = blended.get(str(item["imdb_id"]))
+                if existing is None or float(item.get("confidence") or 0.0) > float(existing.get("confidence") or 0.0):
+                    blended[str(item["imdb_id"])] = item
+            items = sorted(blended.values(), key=lambda item: -float(item.get("confidence") or 0.0))
+
+        if skip > 0:
+            items = items[skip:]
+        items = items[:limit]
+        return stremio_catalog.build_catalog_payload(items)
 
     async def run_library_sync(self, *, trigger_source: str = "manual") -> dict[str, Any]:
         logger.info("Library Sync started.")

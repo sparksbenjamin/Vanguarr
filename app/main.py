@@ -429,6 +429,91 @@ async def jellyfin_suggestions_api(
     }
 
 
+def _parse_stremio_skip(extra: str = "", skip: int = 0) -> int:
+    """Resolve the Stremio catalog skip offset from the path extra or a query param."""
+    if skip and int(skip) > 0:
+        return int(skip)
+    for part in str(extra or "").split("&"):
+        candidate = part.strip()
+        if not candidate.lower().startswith("skip="):
+            continue
+        try:
+            return max(0, int(candidate.split("=", 1)[1]))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+@app.get("/stremio/manifest.json")
+async def stremio_manifest_api(request: Request) -> JSONResponse:
+    service: VanguarrService = request.app.state.vanguarr
+    return JSONResponse(service.stremio_manifest(version=APP_VERSION))
+
+
+@app.get("/stremio/catalog/{stremio_type}/{catalog_id}.json")
+async def stremio_catalog_api(
+    request: Request,
+    stremio_type: str,
+    catalog_id: str,
+    skip: int = 0,
+) -> JSONResponse:
+    service: VanguarrService = request.app.state.vanguarr
+    payload = service.stremio_catalog_payload(
+        stremio_type,
+        catalog_id,
+        skip=max(0, int(skip or 0)),
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Stremio catalog not found.")
+    return JSONResponse(payload)
+
+
+@app.get("/stremio/catalog/{stremio_type}/{catalog_id}/{extra}.json")
+async def stremio_catalog_extra_api(
+    request: Request,
+    stremio_type: str,
+    catalog_id: str,
+    extra: str,
+    skip: int = 0,
+) -> JSONResponse:
+    service: VanguarrService = request.app.state.vanguarr
+    payload = service.stremio_catalog_payload(
+        stremio_type,
+        catalog_id,
+        skip=_parse_stremio_skip(extra, skip),
+    )
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Stremio catalog not found.")
+    return JSONResponse(payload)
+
+
+@app.get("/api/stremio/catalogs")
+async def stremio_catalogs_api(request: Request) -> JSONResponse:
+    service: VanguarrService = request.app.state.vanguarr
+    definitions = service.stremio_catalog_definitions()
+    return JSONResponse({"count": len(definitions), "catalogs": definitions})
+
+
+@app.post("/api/stremio/refresh")
+async def stremio_refresh_api(
+    request: Request,
+    username: str = Form(""),
+) -> JSONResponse:
+    cleaned_username = username.strip() or None
+    started, detail = request.app.state.background_runner.launch_stremio_catalog(cleaned_username)
+    if started:
+        await asyncio.sleep(0)
+    service: VanguarrService = request.app.state.vanguarr
+    return JSONResponse(
+        {
+            "ok": True,
+            "started": started,
+            "detail": detail,
+            "task": service.get_task_snapshot("stremio_catalog"),
+        }
+    )
+
+
 @app.post("/api/webhooks/seer")
 async def seer_webhook(request: Request) -> JSONResponse:
     settings = current_settings(request.app, force=True)

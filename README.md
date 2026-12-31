@@ -245,6 +245,40 @@ Vanguarr is not just a background service. It also ships with a companion Jellyf
 👉 [View Plugin Overview](jellyfin-plugin/README.md)  
 👉 [View Plugin Setup Guide](docs/jellyfin-plugin.md)
 
+## 🧊 Stremio / Gelato Catalogs
+
+Gelato turns Stremio catalogs (via AIOStreams) into on-demand Jellyfin libraries.
+Vanguarr now publishes its ranked, requestable picks as a Stremio catalog addon so
+watch-history driven recommendations can be browsed and streamed without creating
+a Seerr request first.
+
+* **Per-profile catalogs:** one movie + one series catalog per Jellyfin profile
+  (`vanguarr-<profile>-movies`, `vanguarr-<profile>-shows`).
+* **Household catalog:** a blended top-picks catalog across every profile
+  (`vanguarr-all-movies`, `vanguarr-all-shows`).
+* **IMDb-keyed metas:** titles are resolved to IMDb ids (candidate external ids
+  first, then TMDb `external_ids`) because Gelato keys items on IMDb ids.
+* **No requests created:** the refresh uses the Decision Engine shortlist but
+  never calls Seer, so it is safe to run with live requests enabled.
+
+### Wiring it into Gelato
+
+1. In AIOStreams, add a custom addon whose manifest URL is
+   `http://<vanguarr-host>:8000/stremio/manifest.json`.
+2. Let AIOStreams pick up the `Vanguarr: …` catalogs.
+3. In Gelato, enable the Vanguarr catalog(s) you want as Jellyfin libraries.
+
+### Endpoints
+
+* `GET /stremio/manifest.json` — Stremio addon manifest with the catalog list.
+* `GET /stremio/catalog/{type}/{catalogId}.json` — catalog metas (`type` is `movie` or `series`).
+* `GET /stremio/catalog/{type}/{catalogId}/skip=N.json` — same catalog with an offset.
+* `GET /api/stremio/catalogs` — catalog definitions currently advertised (debugging).
+* `POST /api/stremio/refresh` — rebuild the catalog snapshots (optional `username` form field).
+
+Snapshots rebuild on the `Stremio Catalog Refresh Schedule` cron and can be
+triggered manually with `POST /api/stremio/refresh`.
+
 ## 📚 Documentation
 
 Use the front page for the pitch. Use the docs below for the technical detail.
@@ -301,6 +335,7 @@ Vanguarr has two kinds of configuration:
 * `Library Sync Cron`: Cron expression for the Jellyfin library index refresh.
 * `Request Status Sync Enabled`: Polls Seer for status changes on tracked requests so profiles reflect approvals, denials, and availability.
 * `Request Status Sync Cron`: Cron expression for the Seer request-status sync.
+* `Stremio Catalog Refresh Schedule`: Cron expression for rebuilding the Stremio/Gelato catalog snapshots.
 
 ### Tuning
 
@@ -328,6 +363,10 @@ Vanguarr has two kinds of configuration:
 * `Suggestion AI Candidate Limit`: Maximum number of available titles per user that can receive the AI suggestion vote.
 * `Suggestion Recent Cooldown Days`: Hide titles from `Suggested For You` for this many days after the user watches them.
 * `Suggestion Repeat Watch Cutoff`: Treat titles watched at least this many times as rewatch territory and exclude them from suggestions.
+* `Stremio Catalog Enabled`: Publish the Stremio addon catalogs that Gelato/AIOStreams can import.
+* `Stremio Household Catalog Enabled`: Include the blended household catalog in the Stremio manifest.
+* `Stremio Catalog Limit`: How many ranked titles are stored per profile for the Stremio/Gelato catalogs.
+* `Stremio Catalog Minimum Score`: Minimum deterministic score for a title to enter the Stremio/Gelato catalogs.
 
 ### LLM
 

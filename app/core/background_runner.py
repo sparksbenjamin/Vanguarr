@@ -91,6 +91,23 @@ class BackgroundEngineRunner:
     async def launch_suggested_for_you_async(self, username: str | None = None) -> tuple[bool, str]:
         return self.launch_suggested_for_you(username, source="scheduler")
 
+    def launch_stremio_catalog(
+        self,
+        username: str | None = None,
+        *,
+        source: str = "manual",
+    ) -> tuple[bool, str]:
+        return self._launch(
+            engine_name="stremio_catalog",
+            label="Stremio Catalog",
+            target=username,
+            source=source,
+            job_factory=lambda: self.service.refresh_stremio_catalogs(username),
+        )
+
+    async def launch_stremio_catalog_async(self, username: str | None = None) -> tuple[bool, str]:
+        return self.launch_stremio_catalog(username, source="scheduler")
+
     def launch_decision_preview(
         self,
         username: str | None = None,

@@ -134,6 +134,11 @@ class Settings(BaseSettings):
     suggestion_ai_candidate_limit: int = 24
     suggestion_recent_cooldown_days: int = 14
     suggestion_repeat_watch_cutoff: int = 3
+    stremio_catalog_enabled: bool = True
+    stremio_catalog_household_enabled: bool = True
+    stremio_catalog_limit: int = 40
+    stremio_catalog_min_score: float = 0.0
+    stremio_catalog_cron: str = "30 5 * * *"
 
     media_server_provider: str = "jellyfin"
     jellyfin_base_url: str | None = None
@@ -235,6 +240,26 @@ class Settings(BaseSettings):
             raise ValueError("Suggestion repeat watch cutoff must be at least 1.")
         return numeric
 
+    @field_validator("stremio_catalog_limit", mode="before")
+    @classmethod
+    def validate_stremio_catalog_limit(cls, value: object) -> object:
+        if value in ("", None):
+            return 40
+        numeric = int(value)
+        if numeric < 1:
+            raise ValueError("Stremio catalog limit must be at least 1.")
+        return numeric
+
+    @field_validator("stremio_catalog_min_score", mode="before")
+    @classmethod
+    def validate_stremio_catalog_min_score(cls, value: object) -> object:
+        if value in ("", None):
+            return 0.0
+        numeric = float(value)
+        if not 0 <= numeric <= 1:
+            raise ValueError("Stremio catalog minimum score must be between 0 and 1.")
+        return round(numeric, 3)
+
     @field_validator("timezone")
     @classmethod
     def validate_timezone(cls, value: str) -> str:
@@ -250,7 +275,7 @@ class Settings(BaseSettings):
             raise ValueError(f"Media server provider must be one of: {', '.join(sorted(valid))}.")
         return provider
 
-    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron")
+    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron")
     @classmethod
     def validate_cron_expression(cls, value: str) -> str:
         CronTrigger.from_crontab(value)
@@ -814,6 +839,45 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         input_type="number",
         min_value="1",
         step="1",
+    ),
+    SettingFieldDefinition(
+        key="stremio_catalog_enabled",
+        label="Stremio Catalog Enabled",
+        group="Tuning",
+        description="Publish per-profile recommendation catalogs as a Stremio addon so Gelato/AIOStreams can import them.",
+        input_type="checkbox",
+    ),
+    SettingFieldDefinition(
+        key="stremio_catalog_household_enabled",
+        label="Stremio Household Catalog Enabled",
+        group="Tuning",
+        description="Include the blended household catalog (top picks across every profile) in the Stremio manifest.",
+        input_type="checkbox",
+    ),
+    SettingFieldDefinition(
+        key="stremio_catalog_limit",
+        label="Stremio Catalog Limit",
+        group="Tuning",
+        description="How many ranked titles are stored per profile for the Stremio/Gelato catalogs.",
+        input_type="number",
+        min_value="1",
+        step="1",
+    ),
+    SettingFieldDefinition(
+        key="stremio_catalog_min_score",
+        label="Stremio Catalog Minimum Score",
+        group="Tuning",
+        description="Minimum deterministic recommendation score for a title to enter the Stremio/Gelato catalogs.",
+        input_type="number",
+        min_value="0",
+        max_value="1",
+        step="0.01",
+    ),
+    SettingFieldDefinition(
+        key="stremio_catalog_cron",
+        label="Stremio Catalog Refresh Schedule",
+        group="Scheduling",
+        description="Cron expression for rebuilding the Stremio/Gelato catalog snapshots.",
     ),
     SettingFieldDefinition(
         key="llm_temperature",

@@ -75,6 +75,16 @@ class EngineScheduler:
                 coalesce=True,
                 max_instances=1,
             )
+        if settings.stremio_catalog_enabled:
+            scheduler.add_job(
+                self.runner.launch_stremio_catalog_async,
+                trigger=CronTrigger.from_crontab(settings.stremio_catalog_cron, timezone=timezone),
+                id="stremio_catalog",
+                name="Stremio Catalog",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
         scheduler.start()
         self._scheduler = scheduler
 
