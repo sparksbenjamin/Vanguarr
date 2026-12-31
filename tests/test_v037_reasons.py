@@ -1106,3 +1106,73 @@ def test_rejected_line_is_remembered_for_seven_days_then_asked_again(tmp_path) -
     fourth = harness.run(now=start + timedelta(days=8, hours=1))
     assert fourth["detail"]["rejected_cached"] == 2
     assert len(harness.llm.calls) == 2
+
+
+def test_allowed_title_spans_removed_before_forbidden_library_check() -> None:
+    validate = v037_reasons.validate_reason
+    detail_validate = v037_reasons._validate_reason_detail
+    library = [
+        "Despicable Me", "Despicable Me 2",
+        "The Addams Family", "The Addams Family 2",
+        "Minions", "Minions & Monsters",
+        "Garfield", "The Garfield Movie",
+        "Ted", "Up",
+    ]
+    history = ["Despicable Me 2", "The Addams Family 2", "Minions & Monsters", "The Garfield Movie"]
+    shown = "Heat 2"
+
+    # A library title inside an allowed shown/offered title is removed before checking.
+    for reason in (
+        "Because you watched Despicable Me 2: Despicable Me 2 is fun.",
+        "Because you watched The Addams Family 2: The Addams Family 2 is fun.",
+        "Because you watched Minions & Monsters: Minions & Monsters is fun.",
+        "Because you watched The Garfield Movie: The Garfield Movie is fun.",
+    ):
+        assert validate(
+            {"reason": reason, "based_on_titles": [history[0]]},
+            history_titles=history, library_titles=library, shown_title=shown,
+        ) is not None
+
+    # A forbidden title itself is still rejected after allowed spans are removed.
+    bad = detail_validate(
+        {"reason": "Because you watched Despicable Me 2: Despicable Me is fun.", "based_on_titles": ["Despicable Me 2"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    )
+    assert bad[0] is None and bad[1] == "library_title_not_offered"
+    assert bad[2] == "Despicable Me"
+
+    # A title inside a word or a lower-case common word never counts.
+    assert validate(
+        {"reason": "Because you watched Despicable Me 2: it is a great film.", "based_on_titles": ["Despicable Me 2"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    ) is not None
+    assert validate(
+        {"reason": "Because you watched Despicable Me 2: it is upcoming and tediously long.", "based_on_titles": ["Despicable Me 2"]},
+        history_titles=history, library_titles=library, shown_title=shown,
+    ) is not None
+
+
+def test_run_compiles_one_matcher_per_run_and_cached_run_skips_validation(tmp_path, monkeypatch) -> None:
+    harness = Harness(tmp_path)
+    original_matcher = v037_reasons._LibraryTitleMatcher
+    constructions = {"count": 0}
+
+    class CountingMatcher(original_matcher):
+        def __init__(self, titles):
+            constructions["count"] += 1
+            super().__init__(titles)
+
+    monkeypatch.setattr(v037_reasons, "_LibraryTitleMatcher", CountingMatcher)
+    first = harness.run()
+    assert first["detail"]["decorated"] == 2
+    assert constructions["count"] == 1
+
+    def fail_validation(*args, **kwargs):
+        raise AssertionError("cached run must not validate unchanged inputs again")
+
+    monkeypatch.setattr(v037_reasons, "_validate_reason_detail", fail_validation)
+    second = harness.run()
+    assert second["detail"]["decorated"] == 2
+    assert second["detail"]["cached"] == 2
+    assert len(harness.llm.calls) == 1
+    assert all(row.reasoning == GOOD_REASON for row in harness.suggested())

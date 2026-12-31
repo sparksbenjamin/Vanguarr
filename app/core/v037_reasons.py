@@ -150,12 +150,69 @@ def _group_reason_fallback(score_parts: dict[str, Any], code_reason: str = "") -
     return "Available in your library"
 
 
+class _LibraryTitleMatcher:
+    """One compiled library-title matcher for a whole run (not per line)."""
+
+    def __init__(self, titles: Iterable[str]) -> None:
+        clean_titles = {
+            _clean_text(title)
+            for title in titles
+            if _clean_text(title)
+        }
+        self.titles = sorted(
+            clean_titles,
+            key=lambda title: (-len(title), title.casefold()),
+        )
+        self.lookup = {title.casefold(): title for title in self.titles}
+        self.pattern = (
+            re.compile(
+                r"(?<!\w)(?:" + "|".join(re.escape(title) for title in self.titles) + r")(?!\w)",
+                re.I,
+            )
+            if self.titles
+            else None
+        )
+        self._allowed_cache: dict[tuple[str, ...], re.Pattern[str]] = {}
+
+    def strip_allowed(self, text: str, allowed_titles: Iterable[str]) -> str:
+        """Remove shown and offered title spans first, longest first."""
+        allowed = sorted(
+            {
+                _clean_text(title)
+                for title in allowed_titles
+                if _clean_text(title)
+            },
+            key=lambda title: (-len(title), title.casefold()),
+        )
+        if not allowed or not text:
+            return text
+        key = tuple(title.casefold() for title in allowed)
+        pattern = self._allowed_cache.get(key)
+        if pattern is None:
+            pattern = re.compile(
+                r"(?<!\w)(?:" + "|".join(re.escape(title) for title in allowed) + r")(?!\w)",
+                re.I,
+            )
+            if len(self._allowed_cache) < 512:
+                self._allowed_cache[key] = pattern
+        return pattern.sub(lambda match: " " * len(match.group(0)), text)
+
+    def find_titles(self, text: str) -> list[tuple[str, str]]:
+        if self.pattern is None or not text:
+            return []
+        return [
+            (str(self.lookup.get(match.group(0).casefold(), match.group(0))), match.group(0))
+            for match in self.pattern.finditer(text)
+        ]
+
+
 def _empty_context() -> dict[str, Any]:
     return {
         "by_server_id": {},
         "by_title": {},
         "by_key": {},
         "known_titles": [],
+        "title_matcher": _LibraryTitleMatcher([]),
     }
 
 
@@ -221,6 +278,7 @@ def _load_library_context(service: Any) -> dict[str, Any]:
         "by_key": by_key,
         "facts_by_key": facts_by_key,
         "known_titles": sorted(known),
+        "title_matcher": _LibraryTitleMatcher(known),
     }
 
 
@@ -834,34 +892,38 @@ def _contains_library_title(
     shown_title: str,
     allowed_titles: set[str],
     shown_overview: str = "",
+    title_matcher: _LibraryTitleMatcher | None = None,
 ) -> str | None:
+    matcher = title_matcher or _LibraryTitleMatcher(library_titles)
+    allowed_list = [shown_title] + [title for title in allowed_titles if title]
+    remaining = matcher.strip_allowed(reason, allowed_list)
+    if not remaining.strip():
+        return None
     shown_norm = _clean_text(shown_title).casefold()
-    for raw_title in library_titles:
-        title = _clean_text(raw_title)
-        if not title:
-            continue
+    allowed_keys = {
+        _clean_text(title).casefold()
+        for title in allowed_list
+        if _clean_text(title)
+    }
+    for title, matched_text in matcher.find_titles(remaining):
         key = title.casefold()
-        if key == shown_norm or key in allowed_titles:
+        if key in allowed_keys:
             continue
         # Franchise words of the shown title are fine (e.g. "Heat" in "Heat 2").
         if shown_norm and key in shown_norm:
             continue
         if len(title.split()) >= 2:
-            if len(title) < 3:
-                continue
-            pattern = re.compile(rf"(?<!\w){re.escape(title)}(?!\w)", re.I)
-            if pattern.search(reason):
-                return title
-            continue
+            return title
         if len(title) < 2:
             continue
         matched = _one_word_library_title_matches(
-            reason,
+            remaining,
             title,
             shown_title=shown_title,
             shown_overview=shown_overview,
         )
         if matched:
+            del matched_text
             return title
     return None
 
@@ -875,6 +937,7 @@ def _validate_reason_detail(
     shown_title: str = "",
     builtin_watched_title: str = "",
     shown_overview: str = "",
+    title_matcher: _LibraryTitleMatcher | None = None,
 ) -> tuple[tuple[str, list[str]] | None, str, str]:
     """Validate one model reason; returns ((cleaned reason, based_on_titles) | None, code, detail)."""
     if not isinstance(raw, dict):
@@ -914,6 +977,7 @@ def _validate_reason_detail(
         shown_title=shown_title,
         allowed_titles=set(history_lookup),
         shown_overview=shown_overview,
+        title_matcher=title_matcher,
     )
     if blocked is not None:
         return None, "library_title_not_offered", blocked
@@ -959,6 +1023,7 @@ def validate_reason(
     shown_title: str = "",
     builtin_watched_title: str = "",
     shown_overview: str = "",
+    title_matcher: _LibraryTitleMatcher | None = None,
 ) -> tuple[str, list[str]] | None:
     """Validate one model reason; returns (cleaned reason, based_on_titles) or None."""
     result, _code, _detail = _validate_reason_detail(
@@ -969,6 +1034,7 @@ def validate_reason(
         shown_title=shown_title,
         builtin_watched_title=builtin_watched_title,
         shown_overview=shown_overview,
+        title_matcher=title_matcher,
     )
     return result
 
@@ -982,6 +1048,7 @@ def parse_reason_answer(
     library_titles: Iterable[str] = (),
     rejection_counts: dict[str, int] | None = None,
     rejection_entries: list[dict[str, str]] | None = None,
+    title_matcher: _LibraryTitleMatcher | None = None,
 ) -> dict[str, dict[str, Any]]:
     counts = rejection_counts if rejection_counts is not None else {}
 
@@ -1018,6 +1085,7 @@ def parse_reason_answer(
             shown_title=str(entry.get("title") or ""),
             builtin_watched_title=str(entry.get("_builtin_watched") or ""),
             shown_overview=str(entry.get("overview") or ""),
+            title_matcher=title_matcher,
         )
         if validated is None:
             reject(code)
@@ -1316,17 +1384,11 @@ async def run_list_reasons(
                             counts["rejected_cached"] += 1
                             continue
                     else:
-                        validated, _code, _detail = _validate_reason_detail(
-                            cached,
-                            history_titles=offered_global,
-                            other_usernames=other_usernames,
-                            library_titles=library_context.get("known_titles", []),
-                            shown_title=str(entry.get("title") or ""),
-                            builtin_watched_title=str(entry.get("_builtin_watched") or ""),
-                            shown_overview=str(entry.get("overview") or ""),
-                        )
-                        if validated is not None:
-                            reasons_by_id[entry_id] = validated[0]
+                        # A cache hit means title + reason inputs did not change and the
+                        # stored answer was already validated; skip validation for speed.
+                        cached_reason = str(cached.get("reason") or "").strip()
+                        if cached_reason:
+                            reasons_by_id[entry_id] = cached_reason
                             counts["cached"] += 1
                             continue
                 missing_entries.append(entry)
@@ -1356,6 +1418,7 @@ async def run_list_reasons(
                     library_titles=library_context.get("known_titles", []),
                     rejection_counts=user_rejections,
                     rejection_entries=user_rejection_entries,
+                    title_matcher=library_context.get("title_matcher"),
                 )
                 for entry in batch:
                     entry_id = str(entry["id"])

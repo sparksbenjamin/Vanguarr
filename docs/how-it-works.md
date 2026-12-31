@@ -262,8 +262,12 @@ no line may claim watching or liking and popularity boilerplate ("Popular in the
 the line is checked (shown-title words and franchise words of the shown title are fine);
 one-word library titles match only when quoted or capitalized in the middle of a sentence
 and not part of the shown title or a capitalized name in its overview, so ordinary words
-like If, Up, Home and Family do not reject good lines, while longer titles stay strict. The
-matched title is logged in `matched_titles`. Neutral wording is enforced for shared/limited
+like If, Up, Home and Family do not reject good lines, while longer titles stay strict.
+Before checking, the spans of the shown title and offered watched titles are removed from
+the line first (longest first), so a library title inside an allowed one no longer rejects
+it; a title inside a word or lower-case common word never counts. One compiled library-title
+matcher is built per run (not per line), and cached lines whose inputs did not change skip
+validation for speed. The matched title is logged in `matched_titles`. Neutral wording is enforced for shared/limited
 accounts (no kids/family claims, no other usernames, no other person's viewing), and a
 missing, empty, failed, leaking or unverifiable answer leaves the existing code-made reason
 in place — which itself names the watched title when it can ("Same franchise as X", "With
