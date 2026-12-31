@@ -16,6 +16,11 @@ DATA_DIR = BASE_DIR / "data"
 DEFAULT_PROFILES_DIR = DATA_DIR / "profiles"
 DEFAULT_LOGS_DIR = DATA_DIR / "logs"
 DEFAULT_LOG_FILE = DEFAULT_LOGS_DIR / "vanguarr.log"
+PRODUCTION_SCORING_VERSIONS = ("baseline", "v040_movies_part3")
+SCORING_VERSION_OPTIONS = (
+    ("baseline", "Baseline (current production scoring)"),
+    ("v040_movies_part3", "V-040 part 3 for movies, current scoring for shows"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +107,7 @@ class Settings(BaseSettings):
     log_file: Path = DEFAULT_LOG_FILE
     log_level: str = "INFO"
     global_exclusions: str = "No Horror,No Reality TV"
+    scoring_version: str = "baseline"
     request_threshold: float = 0.72
     decision_ai_weight_percent: int = 25
     scheduler_enabled: bool = True
@@ -203,6 +209,17 @@ class Settings(BaseSettings):
         if not 0 <= numeric <= 100:
             raise ValueError("AI decision weight must be between 0 and 100.")
         return numeric
+
+    @field_validator("scoring_version", mode="before")
+    @classmethod
+    def validate_scoring_version(cls, value: object) -> object:
+        cleaned = str(value or "baseline").strip().lower()
+        if not cleaned:
+            return "baseline"
+        if cleaned not in PRODUCTION_SCORING_VERSIONS:
+            choices = ", ".join(PRODUCTION_SCORING_VERSIONS)
+            raise ValueError(f"Scoring version must be one of: {choices}.")
+        return cleaned
 
     @field_validator("profile_recent_signal_weight_percent", mode="before")
     @classmethod
@@ -677,6 +694,18 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
             "than Off are checked, and each poll listing is one favourites query per such profile."
         ),
         placeholder="*/5 * * * *",
+    ),
+    SettingFieldDefinition(
+        key="scoring_version",
+        label="Scoring Version",
+        group="Tuning",
+        description=(
+            "Choose the production ranking variant. Baseline keeps today's scoring for every media type. "
+            "V-040 part 3 ranks movies from the candidate sources with equal weights and keeps today's "
+            "scoring for shows."
+        ),
+        input_type="select",
+        choices=SCORING_VERSION_OPTIONS,
     ),
     SettingFieldDefinition(
         key="global_exclusions",

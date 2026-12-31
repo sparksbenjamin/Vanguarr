@@ -18,6 +18,8 @@ from app.core.v040_candidates import (
 DEFAULT_RIDGE_STRENGTH = 5.0
 FIT_NEGATIVE_SAMPLE = 80
 FIT_MIN_TITLES_PER_TYPE = 4
+MIN_FIT_SAMPLES_PER_TYPE = 12
+MIN_FIT_PERIODS = 2
 
 
 def equal_weights(feature_names: tuple[str, ...] = CANDIDATE_SOURCES) -> dict[str, float]:
@@ -387,15 +389,20 @@ def fit_ranking_weights(
             media_type,
             library_candidates or [],
         )
-        weights = fit_weights_from_samples(
-            samples,
-            ridge_strength=ridge_strength,
+        enough_data = (
+            periods >= MIN_FIT_PERIODS and len(samples) >= MIN_FIT_SAMPLES_PER_TYPE
+        )
+        weights = (
+            fit_weights_from_samples(samples, ridge_strength=ridge_strength)
+            if enough_data
+            else equal_weights()
         )
         results[media_type] = {
             "weights": weights,
             "samples": len(samples),
             "periods": periods,
             "target_mode": target_mode,
+            "fit_used": enough_data,
             "ridge_strength": float(ridge_strength),
             "shrinkage_target": equal_weights(),
         }

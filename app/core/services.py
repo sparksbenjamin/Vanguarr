@@ -1833,10 +1833,32 @@ class VanguarrService:
                     genre_limit=self.settings.genre_candidate_limit,
                     trending_limit=self.settings.trending_candidate_limit,
                 )
-                ranked_candidates = self._rank_candidate_pool(
-                    candidate_pool,
-                    profile_summary=profile_payload,
+                scoring_version = str(
+                    getattr(self.settings, "scoring_version", "baseline") or "baseline"
+                ).strip().lower()
+                scoring_context = (
+                    self._v040_scoring_context(
+                        current_username,
+                        baseline_history,
+                        favorite_items,
+                        candidate_pool,
+                        cutoff=cutoff_ts,
+                    )
+                    if scoring_version != "baseline"
+                    else None
                 )
+                if scoring_version == "baseline":
+                    ranked_candidates = self._rank_candidate_pool(
+                        candidate_pool,
+                        profile_summary=profile_payload,
+                    )
+                else:
+                    ranked_candidates = self._rank_candidate_pool(
+                        candidate_pool,
+                        profile_summary=profile_payload,
+                        scoring_version=scoring_version,
+                        scoring_context=scoring_context,
+                    )
                 baseline_context = self._build_media_item_match_context(baseline_history)
                 holdout_context = self._build_media_item_match_context(holdout_history)
                 favorite_context = self._build_media_item_match_context(favorite_items)
@@ -1864,10 +1886,11 @@ class VanguarrService:
                     filtered_candidates,
                     limit=self.settings.tmdb_candidate_enrichment_limit,
                 )
-                filtered_candidates = self._rank_candidate_pool(
-                    filtered_candidates,
-                    profile_summary=profile_payload,
-                )
+                if scoring_version == "baseline":
+                    filtered_candidates = self._rank_candidate_pool(
+                        filtered_candidates,
+                        profile_summary=profile_payload,
+                    )
                 shortlisted_candidates = self._diversify_candidates(
                     filtered_candidates,
                     limit=normalized_shortlist,
@@ -4641,10 +4664,29 @@ class VanguarrService:
             if self._candidate_feedback_block_reason(candidate, profile_payload) is None
             and self._suggestion_exclusion_reason(candidate, exclusion_context) is None
         ]
-        ranked_candidates = self._rank_candidate_pool(
-            filtered_candidates,
-            profile_summary=profile_payload,
+        scoring_version = str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower()
+        scoring_context = (
+            self._v040_scoring_context(
+                current_username,
+                history,
+                favorite_items,
+                available_candidates,
+            )
+            if scoring_version != "baseline"
+            else None
         )
+        if scoring_version == "baseline":
+            ranked_candidates = self._rank_candidate_pool(
+                filtered_candidates,
+                profile_summary=profile_payload,
+            )
+        else:
+            ranked_candidates = self._rank_candidate_pool(
+                filtered_candidates,
+                profile_summary=profile_payload,
+                scoring_version=scoring_version,
+                scoring_context=scoring_context,
+            )
         ai_candidates, ai_scored, ai_reused = await self._score_suggestion_candidates_with_ai(
             ranked_candidates,
             username=current_username,
@@ -4808,7 +4850,8 @@ class VanguarrService:
                 shortlist,
                 limit=min(self.settings.tmdb_candidate_enrichment_limit, len(shortlist)),
             )
-            shortlist = self._rank_candidate_pool(shortlist, profile_summary=profile_payload)
+            if str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower() == "baseline":
+                shortlist = self._rank_candidate_pool(shortlist, profile_summary=profile_payload)
 
             for candidate in shortlist:
                 features = candidate.setdefault("recommendation_features", {})
@@ -5796,7 +5839,19 @@ class VanguarrService:
         candidates: list[dict[str, Any]],
         *,
         profile_summary: dict[str, Any],
+        scoring_version: str = "baseline",
+        scoring_context: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        version = str(scoring_version or "baseline").strip().lower()
+        if version != "baseline":
+            from app.core.scoring_release import rank_candidates_for_version
+
+            return rank_candidates_for_version(
+                candidates,
+                profile_summary=profile_summary,
+                scoring_version=version,
+                scoring_context=scoring_context,
+            )
         enriched = [cls._annotate_candidate(candidate, profile_summary=profile_summary) for candidate in candidates]
         enriched.sort(
             key=lambda item: (
@@ -5807,6 +5862,29 @@ class VanguarrService:
             )
         )
         return enriched
+
+    def _v040_scoring_context(
+        self,
+        username: str,
+        history: list[dict[str, Any]],
+        favorite_items: list[dict[str, Any]],
+        candidate_pool: list[dict[str, Any]],
+        *,
+        cutoff: float | None = None,
+    ) -> dict[str, Any]:
+        from app.core.scoring_release import build_scoring_context, household_profiles_from_store
+
+        return build_scoring_context(
+            username=username,
+            history=history,
+            hearts=favorite_items,
+            candidate_pool=candidate_pool,
+            peer_profiles=household_profiles_from_store(
+                self.profile_store,
+                current_username=username,
+            ),
+            cutoff=cutoff,
+        )
 
     @classmethod
     def _annotate_candidate(
@@ -6327,6 +6405,12 @@ class VanguarrService:
             f"people {float(breakdown.get('tmdb_people', 0.0)):.2f}, "
             f"brands {float(breakdown.get('tmdb_brands', 0.0)):.2f}."
         )
+        v040_breakdown = features.get("v040_score_breakdown")
+        if isinstance(v040_breakdown, dict) and v040_breakdown:
+            source_text = ", ".join(
+                f"{source} {float(value):.2f}" for source, value in v040_breakdown.items()
+            )
+            reasoning += f" V-040 sources: {source_text}."
         if llm_vote == "UNAVAILABLE":
             return reasoning + " LLM unavailable, so the final score used the code-driven score only."
         if decision == "IGNORE" and llm_vote == "REQUEST":
@@ -6357,6 +6441,12 @@ class VanguarrService:
             f"people {float(breakdown.get('tmdb_people', 0.0)):.2f}, "
             f"brands {float(breakdown.get('tmdb_brands', 0.0)):.2f}."
         )
+        v040_breakdown = features.get("v040_score_breakdown")
+        if isinstance(v040_breakdown, dict) and v040_breakdown:
+            source_text = ", ".join(
+                f"{source} {float(value):.2f}" for source, value in v040_breakdown.items()
+            )
+            reasoning += f" V-040 sources: {source_text}."
         llm_vote = str(features.get("llm_vote") or "UNAVAILABLE")
         llm_reasoning = str(features.get("llm_reasoning") or "").strip()
         if llm_vote == "UNAVAILABLE":
@@ -7846,10 +7936,29 @@ class VanguarrService:
         )
         watched_context = self._build_media_item_match_context(history)
         favorite_context = self._build_media_item_match_context(favorite_items)
-        ranked_candidates = self._rank_candidate_pool(
-            candidate_pool,
-            profile_summary=profile_payload,
+        scoring_version = str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower()
+        scoring_context = (
+            self._v040_scoring_context(
+                current_username,
+                history,
+                favorite_items,
+                candidate_pool,
+            )
+            if scoring_version != "baseline"
+            else None
         )
+        if scoring_version == "baseline":
+            ranked_candidates = self._rank_candidate_pool(
+                candidate_pool,
+                profile_summary=profile_payload,
+            )
+        else:
+            ranked_candidates = self._rank_candidate_pool(
+                candidate_pool,
+                profile_summary=profile_payload,
+                scoring_version=scoring_version,
+                scoring_context=scoring_context,
+            )
         if run_context is not None:
             requested_media_keys = run_context["requested_media_keys"]
             requested_title_keys = run_context["requested_title_keys"]
@@ -7929,10 +8038,11 @@ class VanguarrService:
             filtered_candidates,
             limit=self.settings.tmdb_candidate_enrichment_limit,
         )
-        filtered_candidates = self._rank_candidate_pool(
-            filtered_candidates,
-            profile_summary=profile_payload,
-        )
+        if scoring_version == "baseline":
+            filtered_candidates = self._rank_candidate_pool(
+                filtered_candidates,
+                profile_summary=profile_payload,
+            )
         shortlisted_candidates = self._diversify_candidates(
             filtered_candidates,
             limit=shortlist_limit or self.settings.decision_shortlist_limit,
@@ -9022,6 +9132,7 @@ class VanguarrService:
             "vote_count": 0,
             "popularity": 0,
             "release_date": release_date,
+            "library_added_at": str(item.get("DateCreated") or item.get("DateAdded") or ""),
             "sources": ["library:available"],
             "source_lanes": ["available_library"],
             "media_info": {"status": "available"},
@@ -9118,7 +9229,19 @@ class VanguarrService:
             genres = []
 
         release_date = row.release_date or (str(row.production_year) if row.production_year is not None else None)
-        return {
+        library_added_at = ""
+        tmdb_details: dict[str, Any] | None = None
+        try:
+            stored_payload = json.loads(row.payload_json or "{}")
+            if isinstance(stored_payload, dict):
+                library_added_at = str(
+                    stored_payload.get("DateCreated") or stored_payload.get("DateAdded") or ""
+                )
+                if isinstance(stored_payload.get("tmdb_details"), dict):
+                    tmdb_details = stored_payload["tmdb_details"]
+        except (TypeError, json.JSONDecodeError):
+            library_added_at = ""
+        candidate = {
             "media_type": row.media_type,
             "media_id": cls._stable_candidate_media_id(row.media_type, row.title, external_ids, release_date),
             "title": row.title,
@@ -9128,11 +9251,15 @@ class VanguarrService:
             "vote_count": 0,
             "popularity": 0,
             "release_date": release_date,
+            "library_added_at": library_added_at,
             "sources": ["library:indexed"],
             "source_lanes": ["available_library"],
             "media_info": {"status": row.state},
             "external_ids": external_ids,
         }
+        if tmdb_details:
+            candidate["tmdb_details"] = tmdb_details
+        return candidate
 
     @classmethod
     def _build_watched_external_keys(cls, history: list[dict[str, Any]]) -> set[tuple[str, str, str]]:

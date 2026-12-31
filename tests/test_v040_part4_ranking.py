@@ -129,6 +129,8 @@ def test_part4_fits_movies_and_shows_apart_on_earlier_periods_with_enjoyment_tar
     assert tv_fit["samples"] > 0
     assert movie_fit["target_mode"] == "enjoyment"
     assert tv_fit["target_mode"] == "enjoyment"
+    assert movie_fit["fit_used"] is True
+    assert tv_fit["fit_used"] is True
     assert movie_fit["weights"]["franchise_cast_theme"] > movie_fit["weights"]["household"]
     assert tv_fit["weights"]["household"] > tv_fit["weights"]["franchise_cast_theme"]
     assert sum(movie_fit["weights"].values()) == 1.0 or abs(
@@ -180,6 +182,7 @@ def test_part4_variant_explains_scores_and_falls_back_to_equal_without_history()
     tiny_ranked = variant.rank_with_context({}, [_candidate("movie", "Only Movie", "A heist.")], tiny_context)
     tiny_features = tiny_ranked[0][0]["recommendation_features"]
     assert tiny_features["v040_fit"]["target_mode"] == "insufficient_history"
+    assert tiny_features["v040_fit"]["fit_used"] is False
     assert all(
         abs(weight - 1.0 / len(CANDIDATE_SOURCES)) < 1e-9
         for weight in tiny_features["v040_source_weights"].values()

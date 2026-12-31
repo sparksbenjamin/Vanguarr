@@ -30,6 +30,10 @@ from app.core.v040_ranking import (
     rank_part4_candidate_ranking,
     rank_part4_candidates,
 )
+from app.core.scoring_release import (
+    rank_first_release_candidates,
+    rank_first_release_candidates_default,
+)
 from app.core.services import VanguarrService
 
 
@@ -363,6 +367,16 @@ VARIANTS: dict[str, ScoringVariant] = {
         build_profile=baseline_build_profile,
         rank_candidates=rank_part4_candidates,
         rank_with_context=rank_part4_candidate_ranking,
+    ),
+    "v040_movies_part3": ScoringVariant(
+        name="v040_movies_part3",
+        description=(
+            "V-040 first release: part 3 equal-weight candidate sources for movies, today's "
+            "baseline scoring for shows, with a 0-1 calibrated movie score for existing thresholds."
+        ),
+        build_profile=baseline_build_profile,
+        rank_candidates=rank_first_release_candidates_default,
+        rank_with_context=rank_first_release_candidates,
     ),
 }
 

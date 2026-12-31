@@ -98,10 +98,20 @@ history), the 12-play recent window, the global genre cap and the existing `form
 Named variants in `app/core/scoring.py`: `step1_genre_vocab`, `step2_history_decay`,
 `step2_halflife_30`, `step2_halflife_180`, `step3_separate_tastes`,
 `step4_distinctiveness`, `combo_1_2`, `combo_1_2_halflife_30`, `combo_1_2_halflife_180`,
-`combo_1_3`, `combo_1_2_3`, `v040_part3_candidates` and `v040_part4_ranking`. Combination variants
-are tested to contain the earlier behaviours they build on. A variant replaces baseline only
-where the judge shows a gain, behind the `scoring_version` setting added with those steps; the
-default stays `baseline` until the live baseline has been reviewed.
+`combo_1_3`, `combo_1_2_3`, `v040_part3_candidates`, `v040_part4_ranking` and
+`v040_movies_part3`. Combination variants are tested to contain the earlier behaviours they
+build on. A variant replaces baseline only where the judge shows a gain, behind the
+`scoring_version` setting; the default stays `baseline` until Ben flips it.
+
+`v040_movies_part3` is the first-release production variant: movies use part 3 equal-weight
+source scores (z-scored per media type and calibrated to a 0-1 display score for existing
+thresholds), while shows keep baseline scoring unchanged. Production wires it behind
+`SCORING_VERSION` (`baseline` default, `v040_movies_part3` opt-in) in Suggested For You,
+Decision Engine candidate preparation and backtesting; each ranked movie keeps its baseline
+score in `baseline_deterministic_score`, its baseline breakdown in `baseline_score_breakdown`,
+and the new source provenance/breakdown in `v040_*` fields. Shows are untouched. Optional TMDb
+metadata and MovieLens similarity remain optional; household peers are read from other stored
+profiles locally, never bundled or sent out.
 
 ## V-040 candidate sources (part 3)
 
@@ -133,7 +143,10 @@ not a click: per-user `enjoyment` / `viewing_record` values (`share_watched`, `f
 or a 0-1 score) are used when present; otherwise watched titles score 1 and unwatched candidates
 score 0 as a documented fallback. A ridge penalty shrinks weights toward equal weights (1/6),
 and negative weights are clipped before normalising. The fit is per media type so movies and
-shows get separate weights, and insufficient history falls back to equal weights.
+shows get separate weights; equal weights remain the default and fitted weights are used only
+when there are at least two earlier periods and enough samples for that media type, otherwise
+the fit records `fit_used: false` and falls back to equal weights (insufficient history also
+falls back).
 
 Every pick still records its raw sources, `v040_source_weights` (the fitted weights used),
 `score_breakdown` (weight x z-score per source) and `v040_fit` (`samples`, `periods`,
