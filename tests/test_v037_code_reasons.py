@@ -1,4 +1,5 @@
-from app.core.v041_scoring import score_recipe
+from app.core.v041_lists import _select_suggested_candidates
+from app.core.v041_scoring import assign_list_reasons, score_recipe
 
 
 def _title(key, title, tmdb_id, genres=None, media_type="movie"):
@@ -281,3 +282,112 @@ def test_starter_code_reasons_have_no_vote_counts_or_ratings() -> None:
         assert "vote" not in joined.lower()
         assert "rated" not in joined.lower()
         assert not any(char.isdigit() for char in joined)
+
+
+def test_large_library_reasons_are_built_for_the_stored_list_only() -> None:
+    library: list[dict] = []
+    facts: dict[str, dict] = {}
+    events: list[dict] = []
+    watched_names: list[str] = []
+    next_id = 1
+
+    def add_title(key, title, media_type, tmdb_id, *, keywords=None, genres=None, watched=False):
+        library.append(_title(key, title, tmdb_id, genres or [], media_type))
+        facts[key] = _facts(
+            key,
+            tmdb_id,
+            media_type=media_type,
+            keywords=keywords or [],
+            genres=genres or [],
+        )
+        if watched:
+            watched_names.append(title)
+
+    # 500 library titles: 10 watched movies + 10 watched shows (2 episodes each),
+    # 20 movie and 20 show candidates matching one watched title's unique theme, and
+    # 440 unrelated titles that must not consume the spread cap.
+    for pos in range(10):
+        key = f"movie:{next_id}"
+        add_title(
+            key, f"Watched Movie {pos}", "movie", next_id,
+            keywords=[f"keyword-movie-{pos}"], genres=["Drama"], watched=True,
+        )
+        events.append(_event(key, "2025-12-01T20:00:00Z", share=1.0))
+        next_id += 1
+    for pos in range(10):
+        key = f"tv:{next_id}"
+        add_title(
+            key, f"Watched Show {pos}", "tv", next_id,
+            keywords=[f"keyword-show-{pos}"], genres=["Drama"], watched=True,
+        )
+        events.append(
+            _event(key, "2025-12-01T20:00:00Z", media_type="tv", episode_key="ep1", share=1.0)
+        )
+        events.append(
+            _event(key, "2025-12-02T20:00:00Z", media_type="tv", episode_key="ep2", share=1.0)
+        )
+        next_id += 1
+    for pos in range(10):
+        for copy in range(2):
+            key = f"movie:{next_id}"
+            add_title(
+                key, f"Movie Match {pos}-{copy}", "movie", next_id,
+                keywords=[f"keyword-movie-{pos}"], genres=["Drama"],
+            )
+            next_id += 1
+    for pos in range(10):
+        for copy in range(2):
+            key = f"tv:{next_id}"
+            add_title(
+                key, f"Show Match {pos}-{copy}", "tv", next_id,
+                keywords=[f"keyword-show-{pos}"], genres=["Drama"],
+            )
+            next_id += 1
+    while len([item for item in library if item["media_type"] == "movie"]) < 250:
+        key = f"movie:{next_id}"
+        add_title(key, f"Unrelated Movie {next_id}", "movie", next_id, keywords=["unrelated"])
+        next_id += 1
+    while len([item for item in library if item["media_type"] == "tv"]) < 250:
+        key = f"tv:{next_id}"
+        add_title(key, f"Unrelated Show {next_id}", "tv", next_id, keywords=["unrelated"])
+        next_id += 1
+    assert len(library) == 500
+
+    payload = _payload(library, facts, events)
+    result = score_recipe(payload, username="alex", assign_reasons=False)
+    selected = _select_suggested_candidates(result["titles"], 20)
+    assert len(selected) == 40
+    selected_keys = [str(item["title_key"]) for item in selected]
+    reasons = assign_list_reasons(result, selected_keys)
+    assert set(reasons) == set(selected_keys)
+
+    watched_lookup = {name.casefold(): name for name in watched_names}
+    named_counts: dict[str, int] = {}
+    named_lines = 0
+    for key in selected_keys:
+        reason = reasons[key]
+        matched = None
+        for watched_title in sorted(watched_names, key=len, reverse=True):
+            if watched_title.casefold() in reason.casefold():
+                matched = watched_title
+                break
+        if matched is not None:
+            named_lines += 1
+            named_counts[matched] = named_counts.get(matched, 0) + 1
+        assert "Available in your library" not in reason
+    assert named_lines >= int(len(selected_keys) * 0.8)
+    assert max(named_counts.values()) <= 3
+    assert len(named_counts) >= 2
+    assert all(name.casefold() in watched_lookup for name in named_counts)
+
+    # Order and membership are identical when reasons are filled for every scored title.
+    with_reasons = score_recipe(payload, username="alex", assign_reasons=True)
+    assert [
+        (item["title_key"], item["media_type"], item["rank"], item["score"])
+        for item in with_reasons["titles"]
+    ] == [
+        (item["title_key"], item["media_type"], item["rank"], item["score"])
+        for item in result["titles"]
+    ]
+    with_selected = _select_suggested_candidates(with_reasons["titles"], 20)
+    assert [item["title_key"] for item in with_selected] == selected_keys

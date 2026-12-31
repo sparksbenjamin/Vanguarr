@@ -441,6 +441,9 @@ async def refresh_v041_lists(
                 blocked_title_keys=blocked,
             )
             score_kwargs: dict[str, Any] = {"username": name}
+            if score is _default_scorer():
+                # Reasons are assigned only after ranking, for the rows actually stored per list.
+                score_kwargs["assign_reasons"] = False
             if seasonal_damping:
                 # Only when the switch is on (default off): judge first with v041_recipe_seasonal.
                 score_kwargs["damp_out_of_season"] = True
@@ -448,11 +451,38 @@ async def refresh_v041_lists(
                 score_kwargs["tz"] = getattr(settings, "timezone", None)
             result = score(recipe_input, **score_kwargs)
             candidates = [item for item in (result.get("titles") or []) if isinstance(item, dict)]
+            has_reason_context = isinstance(result, dict) and isinstance(
+                result.get("_reason_context"), dict
+            )
+            suggested_candidates = candidates
+            suggestion_reasons: dict[str, str] = {}
+            if has_reason_context:
+                suggestion_keys = [
+                    str(candidate.get("title_key") or "")
+                    for candidate in _select_suggested_candidates(candidates, per_type_limit)
+                ]
+                suggestion_reasons = _assign_list_reasons(result, suggestion_keys)
+                suggested_candidates = [
+                    {
+                        **candidate,
+                        "reasons": (
+                            [suggestion_reasons[key]]
+                            if key in suggestion_reasons
+                            else [
+                                str(reason)
+                                for reason in (candidate.get("reasons") or [])
+                                if str(reason).strip()
+                            ]
+                        ),
+                    }
+                    for candidate in candidates
+                    for key in [str(candidate.get("title_key") or "")]
+                ]
             stored = _store_suggested_snapshot(
                 service,
                 username=name,
                 jellyfin_user_id=user_ids.get(name, ""),
-                candidates=candidates,
+                candidates=suggested_candidates,
                 library_by_key=library_by_key,
                 per_type_limit=per_type_limit,
                 now=current,
@@ -469,6 +499,36 @@ async def refresh_v041_lists(
                     )
                     if on_demand_candidates:
                         stremio_candidates = on_demand_candidates
+                if has_reason_context and stremio_candidates is candidates:
+                    stremio_keys = [
+                        str(candidate.get("title_key") or "")
+                        for candidate in _select_stremio_candidates(
+                            candidates,
+                            library_by_key,
+                            stremio_limit,
+                        )
+                    ]
+                    stremio_reasons = _assign_list_reasons(
+                        result,
+                        stremio_keys,
+                        shared_reasons=suggestion_reasons,
+                    )
+                    stremio_candidates = [
+                        {
+                            **candidate,
+                            "reasons": (
+                                [stremio_reasons[key]]
+                                if key in stremio_reasons
+                                else [
+                                    str(reason)
+                                    for reason in (candidate.get("reasons") or [])
+                                    if str(reason).strip()
+                                ]
+                            ),
+                        }
+                        for candidate in candidates
+                        for key in [str(candidate.get("title_key") or "")]
+                    ]
                 stremio_total += _store_stremio_snapshot(
                     service,
                     username=name,
@@ -587,6 +647,62 @@ def _starter_on_demand_candidates(
     return []
 
 
+def _assign_list_reasons(
+    result: dict[str, Any],
+    title_keys: list[str],
+    *,
+    shared_reasons: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Assign code-made reasons for one stored list after ranking (no model calls)."""
+    try:
+        from app.core.v041_scoring import assign_list_reasons
+    except Exception:  # noqa: BLE001 - optional recipe module on data-only branches
+        return {}
+    return assign_list_reasons(result, title_keys, shared_reasons=shared_reasons)
+
+
+def _select_suggested_candidates(
+    candidates: list[dict[str, Any]],
+    per_type_limit: int,
+) -> list[dict[str, Any]]:
+    kept: dict[str, list[dict[str, Any]]] = {"movie": [], "tv": []}
+    for candidate in sorted(candidates, key=lambda item: (int(item.get("rank") or 0), str(item.get("title_key") or ""))):
+        media_type = str(candidate.get("media_type") or "").strip().lower()
+        if media_type not in kept:
+            continue
+        if len(kept[media_type]) >= per_type_limit:
+            continue
+        kept[media_type].append(candidate)
+    return [candidate for media_type in ("movie", "tv") for candidate in kept[media_type]]
+
+
+def _select_stremio_candidates(
+    candidates: list[dict[str, Any]],
+    library_by_key: dict[str, dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for candidate in sorted(candidates, key=lambda item: (int(item.get("rank") or 0), str(item.get("title_key") or ""))):
+        if len(selected) >= limit:
+            break
+        title_key = str(candidate.get("title_key") or "")
+        entry = library_by_key.get(title_key) or {}
+        if not entry.get("on_demand"):
+            continue
+        imdb_id = str(entry.get("imdb_id") or "").strip()
+        media_type = str(candidate.get("media_type") or "").strip().lower()
+        stremio_type = STREMIO_TYPE_BY_MEDIA.get(media_type)
+        title = str(candidate.get("title") or entry.get("title") or "").strip()
+        if not imdb_id or not stremio_type or not title:
+            continue
+        if (stremio_type, imdb_id) in seen:
+            continue
+        seen.add((stremio_type, imdb_id))
+        selected.append(candidate)
+    return selected
+
+
 def _store_suggested_snapshot(
     service: Any,
     *,
@@ -597,57 +713,54 @@ def _store_suggested_snapshot(
     per_type_limit: int,
     now: datetime,
 ) -> int:
-    kept: dict[str, list[dict[str, Any]]] = {"movie": [], "tv": []}
-    for candidate in sorted(candidates, key=lambda item: (int(item.get("rank") or 0), str(item.get("title_key") or ""))):
-        media_type = str(candidate.get("media_type") or "").strip().lower()
-        if media_type not in kept:
-            continue
-        if len(kept[media_type]) >= per_type_limit:
-            continue
-        kept[media_type].append(candidate)
+    kept = _select_suggested_candidates(candidates, per_type_limit)
 
     rows: list[SuggestedMedia] = []
     impression_entries: list[dict[str, Any]] = []
-    for media_type in ("movie", "tv"):
-        for position, candidate in enumerate(kept[media_type], start=1):
-            title_key = str(candidate.get("title_key") or "")
-            entry = library_by_key.get(title_key) or {}
-            row = _title_row(candidate, entry)
-            reasons = [str(reason) for reason in (candidate.get("reasons") or []) if str(reason).strip()]
-            rows.append(
-                SuggestedMedia(
-                    jellyfin_user_id=jellyfin_user_id,
-                    username=username,
-                    rank=position,
-                    media_type=media_type,
-                    title=row["title"] or "Unknown",
-                    overview=row["overview"],
-                    production_year=row["year"],
-                    score=float(candidate.get("score") or 0.0),
-                    reasoning="; ".join(reasons[:3]) or "Available in your library",
-                    state="available",
-                    tmdb_id=row["tmdb_id"],
-                    tvdb_id=row["tvdb_id"],
-                    imdb_id=row["imdb_id"],
-                    payload_json=json.dumps(
-                        {
-                            "title_key": title_key,
-                            "scoring_version": SCORING_VERSION,
-                            "recipe": candidate,
-                        },
-                        ensure_ascii=True,
-                    ),
-                )
+    for candidate in kept:
+        title_key = str(candidate.get("title_key") or "")
+        entry = library_by_key.get(title_key) or {}
+        row = _title_row(candidate, entry)
+        reasons = [str(reason) for reason in (candidate.get("reasons") or []) if str(reason).strip()]
+        media_type = str(candidate.get("media_type") or "").strip().lower()
+        # Rank is stored per media type, matching the previous media_type loop.
+        position = 1 + sum(
+            1 for existing in rows if str(existing.media_type) == media_type
+        )
+        rows.append(
+            SuggestedMedia(
+                jellyfin_user_id=jellyfin_user_id,
+                username=username,
+                rank=position,
+                media_type=media_type,
+                title=row["title"] or "Unknown",
+                overview=row["overview"],
+                production_year=row["year"],
+                score=float(candidate.get("score") or 0.0),
+                reasoning="; ".join(reasons[:3]) or "Available in your library",
+                state="available",
+                tmdb_id=row["tmdb_id"],
+                tvdb_id=row["tvdb_id"],
+                imdb_id=row["imdb_id"],
+                payload_json=json.dumps(
+                    {
+                        "title_key": title_key,
+                        "scoring_version": SCORING_VERSION,
+                        "recipe": candidate,
+                    },
+                    ensure_ascii=True,
+                ),
             )
-            impression_entries.append(
-                {
-                    "media_type": media_type,
-                    "title": row["title"] or "Unknown",
-                    "tmdb_id": row["tmdb_id"],
-                    "imdb_id": row["imdb_id"] or "",
-                    "rank": position,
-                }
-            )
+        )
+        impression_entries.append(
+            {
+                "media_type": media_type,
+                "title": row["title"] or "Unknown",
+                "tmdb_id": row["tmdb_id"],
+                "imdb_id": row["imdb_id"] or "",
+                "rank": position,
+            }
+        )
     with service.session_scope() as session:
         session.execute(delete(SuggestedMedia).where(SuggestedMedia.username == username))
         session.add_all(rows)
@@ -680,24 +793,15 @@ def _store_stremio_snapshot(
     now: datetime,
 ) -> int:
     rows: list[StremioCatalogItem] = []
-    seen: set[tuple[str, str]] = set()
-    for candidate in sorted(candidates, key=lambda item: (int(item.get("rank") or 0), str(item.get("title_key") or ""))):
-        if len(rows) >= limit:
-            break
+    for candidate in _select_stremio_candidates(candidates, library_by_key, limit):
         title_key = str(candidate.get("title_key") or "")
         entry = library_by_key.get(title_key) or {}
         # Stremio/Gelato catalogs only list titles that can be streamed: on-demand library rows.
-        if not entry.get("on_demand"):
-            continue
         imdb_id = str(entry.get("imdb_id") or "").strip()
         media_type = str(candidate.get("media_type") or "").strip().lower()
         stremio_type = STREMIO_TYPE_BY_MEDIA.get(media_type)
         title = str(candidate.get("title") or entry.get("title") or "").strip()
-        if not imdb_id or not stremio_type or not title:
-            continue
-        if (stremio_type, imdb_id) in seen:
-            continue
-        seen.add((stremio_type, imdb_id))
+        reasons = [str(reason) for reason in (candidate.get("reasons") or []) if str(reason).strip()]
         genres = [str(genre) for genre in (entry.get("genres") or []) if str(genre).strip()]
         rows.append(
             StremioCatalogItem(
@@ -718,7 +822,12 @@ def _store_stremio_snapshot(
                 genres=",".join(genres[:6]),
                 sources="v041_recipe",
                 payload_json=json.dumps(
-                    {"title_key": title_key, "scoring_version": SCORING_VERSION, "rank": candidate.get("rank")},
+                    {
+                        "title_key": title_key,
+                        "scoring_version": SCORING_VERSION,
+                        "rank": candidate.get("rank"),
+                        "reason": "; ".join(reasons[:3]) or "Available in your library",
+                    },
                     ensure_ascii=True,
                 ),
             )

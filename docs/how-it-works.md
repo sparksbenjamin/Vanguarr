@@ -208,9 +208,12 @@ The code-made reasons shown on the V-041 lists need no model: they name the watc
 they came from with one line per title, strongest first - "Same franchise as X", then
 "Because you watched Z" (TMDb related or matching themes), then "With `<person>` from Y"
 (top-billed cast first 5, director) or "From the creator of X", then the next reason when
-nothing qualifies. Only really watched titles are named (movies at least half their runtime,
-shows at least 2 episodes), no watched title is named more than 3 times in one person's list
-while another qualifying title exists, and vote counts and ratings are never used
+nothing qualifies. Reasons are built only after ranking, in list order, for the rows really
+stored in each list; Suggested For You and the Stremio catalog count the 3-per-watched-title
+spread cap separately, a title shown in both places gets the same reason text, and when the
+cap leaves no under-cap choice the next watched title or reason type is used before ever
+falling back to availability. Only really watched titles are named (movies at least half
+their runtime, shows at least 2 episodes), and vote counts and ratings are never used
 ("Popular in the household" only when nothing better exists, otherwise "Available in your
 library").
 
