@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any, Iterable, Sequence
 
+from app.core.v041_contract import v041_share_sum
 from app.core.v041_phantom import is_phantom_viewing_event
 
 
@@ -486,17 +487,21 @@ def _title_like_flags(
                 entry["shares"].append(share)
         else:
             episode_key = str(event.get("episode_key") or event.get("event_id") or "")
-            if share is not None and share >= 0.5 and episode_key:
-                entry["episodes"][episode_key] = max(
-                    entry["episodes"].get(episode_key, 0.0), share
-                )
+            if share is not None and episode_key:
+                entry["episodes"].setdefault(episode_key, []).append(share)
     likes: dict[str, bool] = {}
     first_starts: dict[str, float] = {}
     for title_key, entry in grouped.items():
         if entry["media_type"] == "movie":
-            likes[title_key] = bool(entry["shares"]) and max(entry["shares"]) >= 0.5
+            total_share = v041_share_sum(entry["shares"])
+            likes[title_key] = total_share is not None and total_share >= 0.5
         else:
-            likes[title_key] = len(entry["episodes"]) >= 2
+            finished_episodes = sum(
+                1
+                for shares in entry["episodes"].values()
+                if (v041_share_sum(shares) or 0.0) >= 0.5
+            )
+            likes[title_key] = finished_episodes >= 2
     for event in events:
         if not _is_real_event(event):
             continue
@@ -546,16 +551,14 @@ def _profile_weights(
                 entry["shares"].append(share)
         else:
             episode_key = str(event.get("episode_key") or event.get("event_id") or "")
-            if share is not None and share >= 0.5 and episode_key:
-                entry["episodes"][episode_key] = max(
-                    entry["episodes"].get(episode_key, 0.0), share
-                )
+            if share is not None and episode_key:
+                entry["episodes"].setdefault(episode_key, []).append(share)
     weights = [0.0] * index.n
     mood_weights = [0.0] * index.n
     for position, entry in grouped.items():
         age = max(0.0, (reference_ts - float(entry["last_ts"])) / 86400.0)
         if entry["media_type"] == "movie":
-            best = max(entry["shares"]) if entry["shares"] else None
+            best = v041_share_sum(entry["shares"])
             if best is not None and best >= 0.8:
                 engagement = 1.0
             elif best is not None and best >= 0.5:
@@ -563,7 +566,11 @@ def _profile_weights(
             else:
                 engagement = -0.2
         else:
-            finished_episodes = len(entry["episodes"])
+            finished_episodes = sum(
+                1
+                for shares in entry["episodes"].values()
+                if (v041_share_sum(shares) or 0.0) >= 0.5
+            )
             if finished_episodes == 0:
                 engagement = 0.0
             else:

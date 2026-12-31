@@ -284,6 +284,7 @@ async def build_merged_viewing(
 
     events_by_user: dict[str, list[dict[str, Any]]] = {}
     session_starts: dict[str, list[datetime]] = {}
+    session_events: dict[str, list[tuple[datetime, dict[str, Any]]]] = {}
     for row in rows:
         person = str(row.username or "").strip()
         if not person:
@@ -296,7 +297,9 @@ async def build_merged_viewing(
         if not row.is_invalid and row.started_at is not None:
             item_id = normalize_item_id(row.item_id)
             if item_id:
-                session_starts.setdefault(f"{person}\n{item_id}", []).append(row.started_at)
+                key = f"{person}\n{item_id}"
+                session_starts.setdefault(key, []).append(row.started_at)
+                session_events.setdefault(key, []).append((row.started_at, event))
 
     if usernames:
         wanted = [str(name) for name in usernames]
@@ -339,11 +342,22 @@ async def build_merged_viewing(
                         diag["history_phantom"] += 1
                     continue
                 item_id = normalize_item_id(item.get("Id"))
-                previous = session_starts.get(f"{person}\n{item_id}", [])
-                duplicate = any(
+                key = f"{person}\n{item_id}"
+                previous = session_starts.get(key, [])
+                matching_sessions = [
+                    session_event
+                    for session_start, session_event in session_events.get(key, [])
+                    if abs((started - session_start).total_seconds()) <= DEDUPE_WINDOW_SECONDS
+                ]
+                duplicate = bool(matching_sessions) or any(
                     abs((started - entry).total_seconds()) <= DEDUPE_WINDOW_SECONDS for entry in previous
                 )
                 if duplicate:
+                    # Keep the Played proof from the history row when it merges into a session:
+                    # Jellyfin Played=true means this item was finished even if a sitting was
+                    # shorter than the runtime or split over several sittings.
+                    for session_event in matching_sessions:
+                        session_event["finish_share"] = 1.0
                     diag["history_duplicates"] += 1
                     continue
                 events_by_user.setdefault(person, []).append(event)
