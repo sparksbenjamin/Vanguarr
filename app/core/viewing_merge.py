@@ -158,7 +158,16 @@ def _history_item_event(
     if not bool(user_data.get("Played")):
         return None, None, "unplayed"
     started = v041_parse_timestamp(user_data.get("LastPlayedDate"))
+    try:
+        play_count = int(user_data.get("PlayCount") or 0)
+    except (TypeError, ValueError):
+        play_count = 0
     if started is None:
+        # Phantom plays: Jellyfin reports Gelato titles without loaded episodes as Played=true
+        # with PlayCount=0 and LastPlayedDate=null (and there is no session). That is not a play,
+        # so it must never create an event or mark the title as watched.
+        if play_count <= 0:
+            return None, None, "phantom"
         return None, None, "date"
     item_id = normalize_item_id(item.get("Id"))
     if not item_id:
@@ -242,6 +251,7 @@ async def build_merged_viewing(
     diag.setdefault("history_kept", 0)
     diag.setdefault("history_duplicates", 0)
     diag.setdefault("history_skipped", 0)
+    diag.setdefault("history_phantom", 0)
     diag.setdefault("history_errors", [])
 
     with service.session_scope() as session:
@@ -304,6 +314,8 @@ async def build_merged_viewing(
                 event, started, reason = _history_item_event(person, item, library)
                 if event is None or started is None:
                     diag["history_skipped"] += 1
+                    if reason == "phantom":
+                        diag["history_phantom"] += 1
                     continue
                 item_id = normalize_item_id(item.get("Id"))
                 previous = session_starts.get(f"{person}\n{item_id}", [])

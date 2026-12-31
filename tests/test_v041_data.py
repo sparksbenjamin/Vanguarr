@@ -188,6 +188,15 @@ class Harness:
     def write_profile(self, username: str, payload: dict) -> None:
         self.service.profile_store.write_payload(username, payload)
 
+    def library(self, entry: tuple[str, int, str]) -> None:
+        media_type, tmdb_id, title = entry
+        self.add_library_item(
+            f"item-{media_type}-{tmdb_id}",
+            title=title,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+        )
+
     def merged(self, **kwargs):
         return asyncio.run(self.service.get_merged_viewing(**kwargs))
 
@@ -412,6 +421,70 @@ def test_history_failures_keep_sessions_and_report_diagnostics(tmp_path) -> None
     record = bare.merged()
     assert len(record["users"]["alice"]["events"]) == 1
     assert bare.jf.history_calls == []
+
+
+def test_phantom_plays_never_become_events_or_mark_titles_watched(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library_item(MOVIE_ITEM, title="The Matrix", tmdb_id=603)
+    harness.add_library_item(MOVIE_OTHER, title="Heat", tmdb_id=949)
+    harness.library(("tv", 999, "Trending Gelato Show"))
+    harness.add_session(source_key="pr:1", item_id=MOVIE_ITEM)
+
+    # Exact live shape: Gelato title returned with Played=true, PlayCount=0, LastPlayedDate=null,
+    # and no session. Two users that never watched anything would otherwise get a "profile".
+    phantom = {
+        "Id": "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+        "Name": "Trending Gelato Show",
+        "Type": "Movie",
+        "UserData": {"Played": True, "PlayCount": 0, "LastPlayedDate": None},
+    }
+    harness.jf.history[ALICE_ID] = [phantom]
+    harness.jf.history[BOB_ID] = [dict(phantom, Id="ffffffff-ffff-ffff-ffff-ffffffffffff", Name="Heat")]
+
+    diagnostics: dict = {}
+    record = asyncio.run(
+        viewing_merge.build_merged_viewing(
+            harness.service, usernames=["alice", "bob"], diagnostics=diagnostics
+        )
+    )
+    assert diagnostics["history_phantom"] == 2
+    assert diagnostics["history_kept"] == 0
+    assert diagnostics["history_skipped"] == 2
+    # Only the real session exists; the phantom title is not a watched title for either user.
+    assert [event["event_id"] for event in record["users"]["alice"]["events"]] == ["session:pr:1"]
+    assert "movie:949" not in record["users"]["alice"]["titles"]
+    assert record["users"].get("bob", {}).get("titles", {}) == {}
+    assert "movie:949" not in record["users"].get("bob", {}).get("titles", {})
+
+    # A played row WITH a play count and a date is still a real play (PlayCount alone is enough
+    # to tell it apart from a phantom row when a date exists).
+    harness.jf.history[BOB_ID] = [
+        {
+            "Id": MOVIE_OTHER,
+            "Name": "Heat",
+            "Type": "Movie",
+            "UserData": {"Played": True, "PlayCount": 2, "LastPlayedDate": "2026-11-01T22:00:00Z"},
+        }
+    ]
+    diagnostics = {}
+    record = asyncio.run(
+        viewing_merge.build_merged_viewing(
+            harness.service, usernames=["alice", "bob"], diagnostics=diagnostics
+        )
+    )
+    assert diagnostics["history_phantom"] == 1
+    assert record["users"]["bob"]["titles"]["movie:949"]["first_real_start"] == "2026-11-01T22:00:00Z"
+
+    # The judge export drops phantoms too (it is built from the merged record).
+    export = asyncio.run(viewing_merge_no_export(harness))
+    bob = next(user for user in export["users"] if user["username"] == "bob")
+    assert [event["event_id"] for event in bob["viewing"]["events"]] == [
+        "history:bob:bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb:2026-11-01T22:00:00Z"
+    ]
+
+
+async def viewing_merge_no_export(harness):
+    return await harness.service.get_judge_export(now=datetime(2026, 12, 31, 0, 0, 0))
 
 
 # ---------------------------------------------------------------------------

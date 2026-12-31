@@ -160,8 +160,11 @@ recordings otherwise) with Jellyfin's own played history, fetched in full throug
 hardened paging the profiles use. A Jellyfin history row is dropped when a session for the same
 person and item already covers it (started within 24 hours of the row's `LastPlayedDate`);
 history plays without a session are kept so plays from before the plugin history still count.
-Jellyfin `Series` rows are ignored because episodes carry the plays. The record carries every
-event with its tiny, autoplay and invalid flags, and first/last real starts per title.
+Jellyfin `Series` rows are ignored because episodes carry the plays. Phantom plays are dropped:
+Jellyfin reports Gelato titles without loaded episodes as `Played=true` with `PlayCount=0` and
+no `LastPlayedDate` (and no session), which is not a play - such rows never become events and
+never mark a title as watched, so those titles stay suggestable. The record carries every event
+with its tiny, autoplay and invalid flags, and first/last real starts per title.
 
 Per-user library access comes from Jellyfin's per-user item listing, which applies that user's
 library access, parental rating and blocked tags, so a child's list can never include titles the
