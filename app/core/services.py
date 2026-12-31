@@ -23,6 +23,7 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
+from app.core import heart_requests
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
@@ -124,6 +125,111 @@ class VanguarrService:
         normalized = self._normalize_saved_profile_payload(username, payload)
         json_path, _summary_path = self.profile_store.write_payload(username, normalized)
         return json_path
+
+    async def update_profile_heart_requests(
+        self,
+        *,
+        username: str,
+        mode: str,
+        seer_user_id: Any = None,
+        weekly_limit: Any = None,
+        source: str = "manifest",
+    ) -> dict[str, Any]:
+        """Save the per-profile heart request settings; turning it on records a new baseline."""
+
+        cleaned_username = str(username or "").strip()
+        if not cleaned_username:
+            raise ValueError("A username is required before saving heart request settings.")
+
+        payload = self.profile_store.read_payload(cleaned_username)
+        previous = heart_requests.normalize_heart_settings(payload.get("heart_requests"))
+        normalized_mode = str(mode or heart_requests.HEART_MODE_OFF).strip().lower()
+        if normalized_mode not in heart_requests.HEART_MODES:
+            raise ValueError("Heart request mode must be Off, First season, or All seasons.")
+
+        updated = heart_requests.normalize_heart_settings(
+            {
+                "mode": normalized_mode,
+                "seer_user_id": seer_user_id,
+                "weekly_limit": weekly_limit,
+                "baseline_at": previous["baseline_at"],
+                "baseline_item_ids": previous["baseline_item_ids"],
+            }
+        )
+        enabling = updated["mode"] != heart_requests.HEART_MODE_OFF and previous["mode"] == heart_requests.HEART_MODE_OFF
+        if enabling:
+            updated["baseline_at"] = None
+            updated["baseline_item_ids"] = []
+        if updated["mode"] == heart_requests.HEART_MODE_OFF:
+            updated["baseline_at"] = None
+            updated["baseline_item_ids"] = []
+
+        payload["heart_requests"] = updated
+        written = self._normalize_saved_profile_payload(cleaned_username, payload)
+        self.profile_store.write_payload(cleaned_username, written)
+        if enabling or updated["mode"] == heart_requests.HEART_MODE_OFF:
+            # Nothing queued before an off switch or a fresh baseline may fire later.
+            heart_requests.clear_open_requests(self, cleaned_username)
+
+        baseline: dict[str, Any] = {"baseline_item_ids": [], "baseline_at": None, "error": None}
+        if updated["mode"] != heart_requests.HEART_MODE_OFF and not updated["baseline_at"]:
+            baseline = await heart_requests.capture_heart_baseline(self, cleaned_username)
+            written = self.profile_store.read_payload(cleaned_username)
+            updated = heart_requests.normalize_heart_settings(written.get("heart_requests"))
+
+        self.record_operation_event(
+            engine=heart_requests.HEART_ENGINE,
+            username=cleaned_username,
+            media_type="profile",
+            media_title=f"Heart request settings updated for {cleaned_username}",
+            source=heart_requests.HEART_DECISION_SOURCE,
+            decision="SETTINGS",
+            reasoning=(
+                f"Heart requests are {updated['mode'].replace('_', ' ')} for {cleaned_username}; weekly limit "
+                f"{updated['weekly_limit']}, Seer user "
+                f"{updated['seer_user_id'] if updated['seer_user_id'] is not None else 'global default'}."
+                + (f" Baseline capture problem: {baseline['error']}" if baseline.get("error") else "")
+            ),
+            error=baseline.get("error"),
+            detail_payload={"mode": updated["mode"], "weekly_limit": updated["weekly_limit"], "trigger": source},
+        )
+        return {"heart_requests": updated, "baseline": baseline}
+
+    async def run_heart_requests(
+        self,
+        *,
+        trigger_source: str = "manual",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run one heart poll: capture baselines, queue new on-demand hearts, submit the due ones."""
+
+        return await heart_requests.run_heart_request_poll(self, trigger_source=trigger_source, now=now)
+
+    def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
+        cleaned_username = str(username or "").strip()
+        if not cleaned_username:
+            return []
+        with self.session_scope() as session:
+            rows = session.scalars(
+                select(heart_requests.HeartRequest)
+                .where(heart_requests.HeartRequest.username == cleaned_username)
+                .order_by(desc(heart_requests.HeartRequest.created_at))
+                .limit(max(1, int(limit)))
+            )
+            return [
+                {
+                    "id": row.id,
+                    "title": row.title,
+                    "media_type": row.media_type,
+                    "state": row.state,
+                    "due_at": row.due_at.isoformat() if row.due_at else None,
+                    "submitted_at": row.submitted_at.isoformat() if row.submitted_at else None,
+                    "attempts": int(row.attempts or 0),
+                    "last_error": row.last_error,
+                    "seer_request_id": row.seer_request_id,
+                }
+                for row in rows
+            ]
 
     def get_logs(self, *, search: str | None = None, limit: int | None = None) -> list[DecisionLog]:
         feed = self.get_log_feed(
@@ -302,6 +408,7 @@ class VanguarrService:
             "request_outcome": "Request Outcome",
             "decision_preview": "Decision Dry Run",
             "backtesting": "Backtesting",
+            "heart_requests": "Heart to Seer",
         }
         normalized = str(engine or "").strip()
         return labels.get(normalized, normalized.replace("_", " ").title() or "System")
@@ -3509,6 +3616,10 @@ class VanguarrService:
                 for folder in (self._normalize_library_folder(item) for item in raw_folders)
                 if folder is not None
             ]
+            on_demand_roots, on_demand_library_ids = heart_requests.resolve_on_demand_targets(
+                normalized_folders,
+                heart_requests.parse_on_demand_libraries(self.settings.on_demand_libraries),
+            )
 
             if normalized_folders:
                 sync_libraries = [
@@ -3580,6 +3691,11 @@ class VanguarrService:
                             skipped += 1
                             library_skipped += 1
                             continue
+                        payload["on_demand"] = heart_requests.item_is_on_demand(
+                            item,
+                            roots=on_demand_roots,
+                            library_item_ids=on_demand_library_ids,
+                        )
                         seen_ids.add(str(payload["media_server_id"]))
                         normalized_payloads.append(payload)
                         library_indexed += 1
@@ -3633,7 +3749,11 @@ class VanguarrService:
                         changed = True
                     else:
                         current_fingerprint = str(row.content_fingerprint or "")
-                        if current_fingerprint != str(payload["content_fingerprint"]) or row.state != "available":
+                        if (
+                            current_fingerprint != str(payload["content_fingerprint"])
+                            or row.state != "available"
+                            or bool(row.on_demand) != bool(payload.get("on_demand"))
+                        ):
                             updated += 1
                             material_changes += 1
                             changed = True
@@ -3654,6 +3774,7 @@ class VanguarrService:
                         row.tvdb_id = payload["tvdb_id"]
                         row.imdb_id = payload["imdb_id"]
                         row.content_fingerprint = str(payload["content_fingerprint"])
+                        row.on_demand = bool(payload.get("on_demand"))
                         row.payload_json = str(payload["payload_json"])
                         row.state = "available"
                         row.last_seen_at = now
@@ -6566,6 +6687,7 @@ class VanguarrService:
         normalized["blocked_titles"] = cls._normalize_string_list(normalized.get("blocked_titles", []), limit=12)
         normalized["profile_exclusions"] = cls._normalize_string_list(normalized.get("profile_exclusions", []), limit=8)
         normalized["operator_notes"] = str(normalized.get("operator_notes") or "").strip()
+        normalized["heart_requests"] = heart_requests.normalize_heart_settings(normalized.get("heart_requests"))
         normalized["profile_state"] = "ready" if cls._has_profile_signal(normalized) else "default"
         normalized["summary_block"] = (
             cls._limit_words(cls._render_profile_block(username, normalized), max_words=500)
@@ -8976,12 +9098,19 @@ class VanguarrService:
         name = str(item.get("Name") or item.get("name") or "").strip()
         if not name:
             return None
+        raw_locations = item.get("Locations") or item.get("locations") or []
+        locations = [
+            str(location).strip().rstrip("/\\")
+            for location in (raw_locations if isinstance(raw_locations, list) else [])
+            if str(location).strip()
+        ]
         return {
             "id": str(item.get("Guid") or item.get("guid") or item_id or name).strip(),
             "item_id": item_id,
             "name": name,
             "collection_type": str(item.get("CollectionType") or item.get("collectionType") or "mixed").strip()
             or "mixed",
+            "locations": locations,
         }
 
     @classmethod

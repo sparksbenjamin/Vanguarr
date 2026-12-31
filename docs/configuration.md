@@ -29,6 +29,7 @@ Everything else can live in the runtime settings store after first boot.
 | Variable | Required | Notes |
 | --- | --- | --- |
 | `MEDIA_SERVER_PROVIDER` | Yes | `jellyfin` or `plex` |
+| `ON_DEMAND_LIBRARIES` | No | Comma-separated Jellyfin library names that hold on-demand (Gelato) copies. Blank means no library is on demand, so heart-to-Seer requests nothing. The names are matched against the folders Jellyfin reports at library sync time; item paths are compared with those folders' locations |
 | `JELLYFIN_BASE_URL` | If using Jellyfin | Base Jellyfin URL |
 | `JELLYFIN_API_KEY` | If using Jellyfin | Used to list users, read history, and handle plugin install flows |
 | `PLEX_BASE_URL` | If using Plex | Base Plex Media Server URL |
@@ -77,6 +78,7 @@ Important behavior:
 | `DECISION_CRON` | `0 4 * * *` | Daily Decision Engine run |
 | `LIBRARY_SYNC_ENABLED` | `true` | Enables Jellyfin library indexing |
 | `LIBRARY_SYNC_CRON` | `0 */4 * * *` | Jellyfin library sync schedule |
+| `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll schedule. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
 | `SUGGESTIONS_ENABLED` | `true` | Enables per-user suggestion snapshots |
 | `SUGGESTIONS_LIMIT` | `20` | Number of ranked available titles stored per user |
 | `SUGGESTION_AI_THRESHOLD` | `0.58` | Minimum score required for a title to appear in Suggested For You, and the gate for AI re-ranking |

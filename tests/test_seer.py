@@ -413,3 +413,61 @@ def test_request_media_returns_existing_request_id_for_duplicate_response() -> N
         assert "already exists" in result.message.lower()
 
     asyncio.run(scenario())
+
+
+def test_request_media_accepts_season_choice_and_per_request_seer_user() -> None:
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = {"content-type": "application/json"}
+            self.content = b"{}"
+            self.reason_phrase = "Created"
+            self.text = ""
+
+        def json(self) -> dict:
+            return self._payload
+
+    class FakeAsyncClient:
+        last_json: dict | None = None
+        last_headers: dict | None = None
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def request(self, *, method: str, url: str, json: dict, headers: dict):
+            FakeAsyncClient.last_json = json
+            FakeAsyncClient.last_headers = headers
+            return FakeResponse(201, {"id": 43, "status": 2})
+
+    async def scenario() -> None:
+        settings = Settings(
+            seer_base_url="http://seer.local",
+            seer_api_key="token",
+            seer_request_user_id=12,
+        )
+        client = SeerClient(settings)
+
+        with patch("app.api.seer.httpx.AsyncClient", FakeAsyncClient):
+            result = await client.request_media("tv", 1399, seasons="all", seer_user_id=77)
+
+        assert result.created is True
+        assert FakeAsyncClient.last_json == {"mediaType": "tv", "mediaId": 1399, "seasons": "all"}
+        assert FakeAsyncClient.last_headers is not None
+        assert FakeAsyncClient.last_headers["X-Api-User"] == "77"
+
+        with patch("app.api.seer.httpx.AsyncClient", FakeAsyncClient):
+            await client.request_media("movie", 603)
+
+        assert FakeAsyncClient.last_json == {"mediaType": "movie", "mediaId": 603}
+        # No per-request user falls back to the global Seer request user, as before.
+        assert FakeAsyncClient.last_headers is not None
+        assert FakeAsyncClient.last_headers["X-Api-User"] == "12"
+
+    asyncio.run(scenario())

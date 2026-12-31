@@ -85,6 +85,15 @@ class EngineScheduler:
                 coalesce=True,
                 max_instances=1,
             )
+        scheduler.add_job(
+            self.runner.launch_heart_requests_async,
+            trigger=CronTrigger.from_crontab(settings.heart_request_poll_cron, timezone=timezone),
+            id="heart_requests",
+            name="Heart to Seer",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
         scheduler.start()
         self._scheduler = scheduler
 

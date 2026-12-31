@@ -6,6 +6,7 @@ All notable changes to Vanguarr are tracked here.
 
 ### Changes
 
+* Heart to Seer, per profile: a profile can now auto-request hearts on on-demand (Gelato) titles. A new Heart to Seer panel on the profile page sets Off / First season / All seasons (movies are requested for any mode except Off), an optional Seer user for that profile, and a weekly limit (default 5). Turning it on records the profile's current hearts as the baseline; a new heart waits 10 minutes and is cancelled if the heart is removed in that time. Titles already in the local library or already requested or available in Seer are skipped, each submission, skip and failure gets a `Heart to Seer` decision-log row with source `heart`, and failures retry up to three times. New settings `On-Demand Libraries` and `Heart Request Poll Schedule` (default every 5 minutes, only for profiles that are on) control detection and cost; default Off means an upgrade changes nothing. Hearts still count as a taste signal as before.
 * The Jellyfin plugin now ships one build per supported Jellyfin line from the same source: a Jellyfin 10.11 build and a Jellyfin 12.3 build, each packaged as its own zip. Plugin `1.2.6.0` is the Jellyfin 12.3 build; `1.2.5.0` stays the Jellyfin 10.11 build. Installation on a 10.11 server is unchanged.
 
 ### Fixes

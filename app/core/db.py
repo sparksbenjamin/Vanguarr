@@ -58,6 +58,8 @@ def _migrate_runtime_schema() -> None:
         library_columns = {column["name"] for column in inspector.get_columns("library_media")}
         if "content_fingerprint" not in library_columns:
             statements.append("ALTER TABLE library_media ADD COLUMN content_fingerprint VARCHAR(64) NOT NULL DEFAULT ''")
+        if "on_demand" not in library_columns:
+            statements.append("ALTER TABLE library_media ADD COLUMN on_demand BOOLEAN NOT NULL DEFAULT 0")
 
     if not statements:
         return

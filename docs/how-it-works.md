@@ -92,6 +92,23 @@ This avoids:
 
 For setup details, see [Jellyfin Plugin Setup](jellyfin-plugin.md).
 
+## Heart To Download, Per Profile
+
+A profile can be set to turn its hearts into downloads, but only for titles it is streaming on demand.
+
+* The `Heart to Seer` panel on the profile page sets `Off` (default), `First season`, or `All seasons`. Movies are requested for any mode except `Off`.
+* Turning it on records that profile's current hearts as the baseline, so only hearts added afterwards count. Turning it off and on again takes a new baseline.
+* A new heart on an on-demand (Gelato) title waits 10 minutes before it is filed with Seer. Removing the heart during that window cancels it; removing it later never cancels a request or deletes anything.
+* Nothing is requested when a real local copy is already in the library, or the title is already requested or already known to Seer.
+* Each profile can name an optional Seer user, so Seer's own approvals and quotas apply to that person, and has a weekly limit (default 5).
+* At most one submission happens per profile and title, across restarts and retries. Failed submissions retry up to three times and are shown on the profile page and in the War Room.
+* Every submission, skip, cancellation and failure writes a decision-log row with engine `Heart to Seer` and source `heart`.
+* There is no score threshold and no LLM vote: the heart is the decision. Hearts keep feeding profiles and suggestions exactly as before.
+
+How Vanguarr knows a title is on demand: `On-Demand Libraries` in Settings names the Jellyfin libraries that hold on-demand copies. Library Sync and the heart poll compare each item's Jellyfin path with those libraries' locations (and fall back to the library item id), so no filesystem path is hardcoded. The heart poll runs on `Heart Request Poll Schedule`, lists favourites only for profiles with the mode on, and makes no Seer or LLM calls until a heart is due.
+
+When the download lands, Jellyfin can hold two items for one title: the on-demand copy that carries the heart and watch progress, and the new local copy. Vanguarr never requests the title again and treats the local copy as already here; the duplicate items themselves are a Jellyfin/Gelato library matter.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

@@ -198,7 +198,7 @@ class JellyfinClient(BaseAPIClient):
                     "sortOrder": "Ascending",
                     "fields": (
                         "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,"
-                        "PremiereDate,SeriesName,SeriesId,Taglines,UserData"
+                        "PremiereDate,SeriesName,SeriesId,Taglines,UserData,Path"
                     ),
                 },
             )
@@ -256,7 +256,7 @@ class JellyfinClient(BaseAPIClient):
                 "sortBy": "SortName",
                 "sortOrder": "Ascending",
                 "fields": (
-                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate"
+                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate,Path"
                 ),
             }
             if user_id:

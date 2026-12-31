@@ -146,7 +146,39 @@ class LibraryMedia(Base):
     tvdb_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     imdb_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     content_fingerprint: Mapped[str] = mapped_column(String(64), default="", index=True)
+    on_demand: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class HeartRequest(Base):
+    """One heart-to-Seer submission candidate, keyed once per profile and title."""
+
+    __tablename__ = "heart_requests"
+    __table_args__ = (
+        UniqueConstraint("username", "media_type", "title_key", name="uq_heart_request_per_user_title"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        index=True,
+    )
+    username: Mapped[str] = mapped_column(String(255), index=True)
+    jellyfin_item_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    media_type: Mapped[str] = mapped_column(String(32), index=True)
+    title_key: Mapped[str] = mapped_column(String(255), index=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    external_ids_json: Mapped[str] = mapped_column(Text, default="{}")
+    state: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    due_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    seer_request_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
