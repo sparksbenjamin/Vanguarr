@@ -135,6 +135,8 @@ class SeerClient(BaseAPIClient):
         media_id: int,
         *,
         tvdb_id: int | None = None,
+        seasons: list[int] | str | None = None,
+        seer_user_id: int | None = None,
     ) -> SeerRequestResult:
         settings = self._refresh_connection()
         if not settings.seer_api_key:
@@ -142,13 +144,14 @@ class SeerClient(BaseAPIClient):
 
         body: dict[str, Any] = {"mediaType": media_type, "mediaId": media_id}
         if media_type == "tv":
-            body["seasons"] = [1]
+            body["seasons"] = seasons if seasons is not None else [1]
             if tvdb_id is not None:
                 body["tvdbId"] = tvdb_id
         request_headers = dict(self.headers)
-        if settings.seer_request_user_id is not None:
+        request_user_id = seer_user_id if seer_user_id is not None else settings.seer_request_user_id
+        if request_user_id is not None:
             # Attribute the request to a Seer user without forcing admin-style request handling.
-            request_headers["X-Api-User"] = str(settings.seer_request_user_id)
+            request_headers["X-Api-User"] = str(request_user_id)
 
         self._require_base_url()
         try:

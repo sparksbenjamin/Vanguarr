@@ -127,6 +127,13 @@ class ProfileStore:
             "blocked_titles": [],
             "profile_exclusions": [],
             "operator_notes": "",
+            "heart_requests": {
+                "mode": "off",
+                "seer_user_id": None,
+                "weekly_limit": 5,
+                "baseline_at": None,
+                "baseline_item_ids": [],
+            },
             "request_outcome_insights": {
                 "counts": {},
                 "positive_titles": [],

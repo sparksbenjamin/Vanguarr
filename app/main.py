@@ -870,6 +870,11 @@ async def manifest(request: Request, username: str = "", custom_username: str = 
         else []
     )
     request_history = service.get_request_history(selected_user, limit=8) if selected_user else []
+    heart_settings = (
+        (profile_payload_live.get("heart_requests") if isinstance(profile_payload_live, dict) else None)
+        or {}
+    )
+    heart_requests_recent = service.get_recent_heart_requests(selected_user, limit=8) if selected_user else []
     profile_task_snapshots = service.get_profile_task_snapshots(selected_user) if selected_user else {}
     decision_preview_task = profile_task_snapshots.get("decision_preview", {}) if selected_user else {}
     decision_preview_detail = (
@@ -901,6 +906,8 @@ async def manifest(request: Request, username: str = "", custom_username: str = 
             "suggestions_preview": suggestions_preview,
             "suggestions_limit": settings.suggestions_limit,
             "request_history": request_history,
+            "heart_settings": heart_settings,
+            "heart_requests_recent": heart_requests_recent,
             "profile_task_snapshots": profile_task_snapshots,
             "review_requested": str(review or "").strip() in {"1", "true", "yes", "on"},
             "decision_preview": decision_preview,
@@ -1003,6 +1010,37 @@ async def manifest_action_profile_guidance(
         username=cleaned_username,
         review=review,
     )
+
+
+@app.post("/manifest/actions/heart-requests")
+async def manifest_action_heart_requests(
+    request: Request,
+    username: str = Form(""),
+    heart_mode: str = Form("off"),
+    heart_seer_user_id: str = Form(""),
+    heart_weekly_limit: str = Form(""),
+    review: str = Form(""),
+) -> RedirectResponse:
+    cleaned_username = username.strip()
+    if not cleaned_username:
+        return redirect_to_manifest("Select a profile before saving heart request settings.")
+
+    try:
+        result = await request.app.state.vanguarr.update_profile_heart_requests(
+            username=cleaned_username,
+            mode=heart_mode,
+            seer_user_id=heart_seer_user_id,
+            weekly_limit=heart_weekly_limit,
+            source="manifest",
+        )
+    except ValueError as exc:
+        return redirect_to_manifest(str(exc), username=cleaned_username, review=review)
+
+    message = f"Saved heart requests for {cleaned_username}."
+    baseline_error = (result.get("baseline") or {}).get("error")
+    if baseline_error:
+        message = f"Saved heart requests for {cleaned_username}. Heart baseline not recorded: {baseline_error}"
+    return redirect_to_manifest(message, username=cleaned_username, review=review)
 
 
 @app.post("/manifest/actions/request-outcome")

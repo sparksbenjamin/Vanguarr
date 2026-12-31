@@ -154,6 +154,18 @@ class BackgroundEngineRunner:
     async def launch_request_status_sync_async(self, username: str | None = None) -> tuple[bool, str]:
         return self.launch_request_status_sync(username, source="scheduler")
 
+    def launch_heart_requests(self, *, source: str = "manual") -> tuple[bool, str]:
+        return self._launch(
+            engine_name="heart_requests",
+            label="Heart to Seer",
+            target=None,
+            source=source,
+            job_factory=lambda: self.service.run_heart_requests(trigger_source=source),
+        )
+
+    async def launch_heart_requests_async(self) -> tuple[bool, str]:
+        return self.launch_heart_requests(source="scheduler")
+
     def is_running(self, engine_name: str) -> bool:
         task = self._tasks.get(engine_name)
         return bool(task and not task.done())

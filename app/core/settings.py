@@ -111,6 +111,7 @@ class Settings(BaseSettings):
     library_sync_cron: str = "0 */4 * * *"
     request_status_sync_enabled: bool = True
     request_status_sync_cron: str = "15 * * * *"
+    heart_request_poll_cron: str = "*/5 * * * *"
     health_cache_seconds: int = 30
     profile_history_limit: int = 40
     profile_use_full_history: bool = False
@@ -142,6 +143,7 @@ class Settings(BaseSettings):
     stremio_catalog_cron: str = "30 5 * * *"
 
     media_server_provider: str = "jellyfin"
+    on_demand_libraries: str = ""
     jellyfin_base_url: str | None = None
     jellyfin_api_key: str | None = None
     plex_base_url: str | None = None
@@ -276,7 +278,7 @@ class Settings(BaseSettings):
             raise ValueError(f"Media server provider must be one of: {', '.join(sorted(valid))}.")
         return provider
 
-    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron")
+    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron")
     @classmethod
     def validate_cron_expression(cls, value: str) -> str:
         CronTrigger.from_crontab(value)
@@ -490,6 +492,17 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         choices=MEDIA_SERVER_PROVIDER_OPTIONS,
     ),
     SettingFieldDefinition(
+        key="on_demand_libraries",
+        label="On-Demand Libraries",
+        group="Integrations",
+        description=(
+            "Comma-separated Jellyfin library names whose items are on-demand (Gelato) copies, for example "
+            "'Gelato'. Blank means no library is on demand, so heart-to-Seer requests nothing. The library "
+            "names are matched against the folders Jellyfin reports at library sync time."
+        ),
+        placeholder="Gelato",
+    ),
+    SettingFieldDefinition(
         key="jellyfin_base_url",
         label="Jellyfin Base URL",
         group="Integrations",
@@ -642,6 +655,16 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         group="Scheduling",
         description="Cron expression for the Seer request-status sync.",
         placeholder="15 * * * *",
+    ),
+    SettingFieldDefinition(
+        key="heart_request_poll_cron",
+        label="Heart Request Poll Schedule",
+        group="Scheduling",
+        description=(
+            "Cron expression for the heart-to-Seer poll. Only profiles with a heart request mode other "
+            "than Off are checked, and each poll listing is one favourites query per such profile."
+        ),
+        placeholder="*/5 * * * *",
     ),
     SettingFieldDefinition(
         key="global_exclusions",

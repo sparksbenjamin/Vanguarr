@@ -395,6 +395,63 @@
 
       <section class="surface rounded-[1.45rem] overflow-hidden">
         <div class="border-b border-white/5 px-5 py-4">
+          <p class="panel-kicker">Heart to Seer</p>
+          <h2 class="mt-2 panel-title">Auto-request hearts on on-demand titles</h2>
+          <p class="mt-2 text-sm leading-6 text-[var(--text-soft)]">
+            When this is on, a heart on an on-demand (Gelato) title waits 10 minutes and is then sent to Seer for this profile. No score or AI vote: the heart is the decision. Titles already in the local library, already requested, or already in Seer are skipped. Hearts keep working as a taste signal either way.
+          </p>
+        </div>
+        <div class="space-y-5 px-5 py-5">
+          <form method="post" action="/manifest/actions/heart-requests" class="space-y-4">
+            <input type="hidden" name="username" value="{{ selected_user }}" />
+            <input type="hidden" name="review" value="1" />
+            <div class="grid gap-4 lg:grid-cols-3">
+              <div>
+                <label class="mb-2 block text-sm font-medium" for="heart-mode">Heart request mode</label>
+                <select id="heart-mode" name="heart_mode" class="field-input text-sm">
+                  <option value="off" {% if heart_settings.get("mode", "off") == "off" %}selected{% endif %}>Off</option>
+                  <option value="first_season" {% if heart_settings.get("mode") == "first_season" %}selected{% endif %}>First season</option>
+                  <option value="all_seasons" {% if heart_settings.get("mode") == "all_seasons" %}selected{% endif %}>All seasons</option>
+                </select>
+              </div>
+              <div>
+                <label class="mb-2 block text-sm font-medium" for="heart-seer-user-id">Seer user ID (optional)</label>
+                <input id="heart-seer-user-id" name="heart_seer_user_id" class="field-input text-sm" value="{{ heart_settings.get('seer_user_id') if heart_settings.get('seer_user_id') is not none else '' }}" placeholder="Blank uses the global Seer request user" />
+              </div>
+              <div>
+                <label class="mb-2 block text-sm font-medium" for="heart-weekly-limit">Weekly limit</label>
+                <input id="heart-weekly-limit" name="heart_weekly_limit" type="number" min="1" max="100" step="1" class="field-input text-sm" value="{{ heart_settings.get('weekly_limit', 5) }}" />
+              </div>
+            </div>
+            <p class="text-sm leading-6 text-[var(--text-soft)]">
+              Movies are requested for any mode except Off. Turning this on records the profile's current hearts as the baseline, so only hearts added later count; turning it off and on again takes a new baseline. Removing a heart during the 10-minute wait cancels the request; removing it later never cancels anything.
+              {% if heart_settings.get("baseline_at") %}Baseline recorded {{ heart_settings.get("baseline_at") }} ({{ heart_settings.get("baseline_item_ids", [])|length }} heart(s)).{% endif %}
+            </p>
+            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <p class="text-sm leading-6 text-[var(--text-soft)]">On-Demand Libraries in Settings decides which Jellyfin libraries count as on demand.</p>
+              <button class="button button-primary sm:min-w-[180px]" type="submit">Save Heart Requests</button>
+            </div>
+          </form>
+          {% if heart_requests_recent %}
+          <div class="space-y-2">
+            <p class="mono text-[0.72rem] uppercase tracking-[0.18em] text-[var(--text-dim)]">Recent heart requests</p>
+            {% for item in heart_requests_recent %}
+            <div class="rounded-2xl border border-[rgba(160,182,207,0.08)] bg-black/10 px-4 py-3 text-sm leading-6 text-[var(--text-soft)]">
+              <span class="status-pill status-neutral">{{ item.state }}</span>
+              <span class="font-medium text-white">{{ item.title }}</span>
+              <span>({{ item.media_type }})</span>
+              {% if item.submitted_at %}<span>submitted {{ item.submitted_at }}</span>{% elif item.due_at %}<span>due {{ item.due_at }}</span>{% endif %}
+              {% if item.seer_request_id %}<span>Seer request {{ item.seer_request_id }}</span>{% endif %}
+              {% if item.last_error %}<span class="text-[var(--red)]">last error: {{ item.last_error }}</span>{% endif %}
+            </div>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+      </section>
+
+      <section class="surface rounded-[1.45rem] overflow-hidden">
+        <div class="border-b border-white/5 px-5 py-4">
           <p class="panel-kicker">Outcome Learning</p>
           <h2 class="mt-2 panel-title">What happened after requests</h2>
         </div>
