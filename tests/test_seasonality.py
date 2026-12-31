@@ -1,9 +1,16 @@
-"""F3: out-of-season damping for holiday titles (judge variant + recipe rule, off by default)."""
+"""F3 v2: out-of-season damping for Christmas titles (judge variant + recipe rule, off by default).
+
+Live spec (Ben's real-data result): stronger penalty with a personal out-of-season history
+exemption, narrow Christmas detection (title/collection/genre, or keyword backed by the
+overview; no generic holiday/new-year words), season 1 November..1 January inclusive in the
+server's time zone.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -73,8 +80,23 @@ def _facts(
     }
 
 
+def _event(event_id: str, key: str, started_at: str, media_type: str = "movie") -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "media_type": media_type,
+        "title_key": key,
+        "episode_key": f"{key}:item:{event_id}",
+        "started_at": started_at,
+        "finish_share": 0.95,
+        "source": "playback_reporting",
+        "is_tiny": False,
+        "is_autoplay": False,
+        "is_invalid": False,
+    }
+
+
 def _seasonal_fixture() -> tuple[list[dict], dict[str, dict], dict[str, Any]]:
-    """Two watched heist films plus a seasonal and a normal candidate with equal signals."""
+    """Two watched heist films plus a Christmas candidate and a normal twin with equal signals."""
     library = [
         _title("movie:1", "movie", "Loved Heist", genres=["Thriller"], overview="A crew plans a bank heist.", tmdb_id=1),
         _title("movie:2", "movie", "Heist Two", genres=["Thriller"], overview="A crew plans a second bank heist.", tmdb_id=2),
@@ -88,7 +110,7 @@ def _seasonal_fixture() -> tuple[list[dict], dict[str, dict], dict[str, Any]]:
         "movie:1": _facts("movie:1", "movie", 1, keywords=["heist", "crew"], genres=["Thriller"], cast=["Jane Doe"], collection_id=500, recommendations=[2], votes=5000, overview="A crew plans a bank heist."),
         "movie:2": _facts("movie:2", "movie", 2, keywords=["heist", "crew"], genres=["Thriller"], cast=["Jane Doe"], collection_id=500, recommendations=[1], votes=4000, overview="A crew plans a second bank heist."),
         "movie:3": _facts("movie:3", "movie", 3, keywords=["farm"], genres=["Drama"], cast=["Drama Actor"], votes=100, overview="A quiet family drama."),
-        # Identical signals to movie:31; only the facts keywords/title mark it seasonal.
+        # Identical signals to movie:31; only the title/facts mark movie:30 as Christmas.
         "movie:30": _facts("movie:30", "movie", 30, keywords=["christmas", "heist", "crew"], genres=["Thriller"], cast=["Jane Doe"], collection_id=500, recommendations=[1], votes=4000, overview="A crew plans a bank heist at Christmas."),
         "movie:31": _facts("movie:31", "movie", 31, keywords=["heist", "crew"], genres=["Thriller"], cast=["Jane Doe"], collection_id=500, recommendations=[1], votes=4000, overview="A crew plans a bank heist at Christmas."),
         "tv:10": _facts("tv:10", "tv", 10, keywords=["crime", "crew"], genres=["Crime"], cast=["Show Actor"], recommendations=[11], votes=6000, overview="A chemistry teacher turns to crime."),
@@ -96,21 +118,9 @@ def _seasonal_fixture() -> tuple[list[dict], dict[str, dict], dict[str, Any]]:
     }
     viewing = {
         "events": [
-            {
-                "event_id": "e1", "media_type": "movie", "title_key": "movie:1", "episode_key": "movie:1:item:1",
-                "started_at": "2025-11-01T20:00:00Z", "finish_share": 0.95, "source": "playback_reporting",
-                "is_tiny": False, "is_autoplay": False, "is_invalid": False,
-            },
-            {
-                "event_id": "e2", "media_type": "movie", "title_key": "movie:2", "episode_key": "movie:2:item:2",
-                "started_at": "2025-11-02T20:00:00Z", "finish_share": 0.9, "source": "playback_reporting",
-                "is_tiny": False, "is_autoplay": False, "is_invalid": False,
-            },
-            {
-                "event_id": "e3", "media_type": "tv", "title_key": "tv:10", "episode_key": "tv:10:item:ep1",
-                "started_at": "2025-11-03T20:00:00Z", "finish_share": 0.9, "source": "playback_reporting",
-                "is_tiny": False, "is_autoplay": False, "is_invalid": False,
-            },
+            _event("e1", "movie:1", "2025-11-01T20:00:00Z"),
+            _event("e2", "movie:2", "2025-11-02T20:00:00Z"),
+            _event("e3", "tv:10", "2025-11-03T20:00:00Z", media_type="tv"),
         ],
         "titles": {},
     }
@@ -125,47 +135,143 @@ def _seasonal_fixture() -> tuple[list[dict], dict[str, dict], dict[str, Any]]:
     return library, facts, payload
 
 
-def test_seasonality_signal_is_data_driven_from_keywords_genres_and_title_words() -> None:
-    assert seasonality.is_seasonal_title({"title": "Christmas Heist"}, {"keywords": ["christmas"]}) is True
+def _acceptance_fixture() -> tuple[dict[str, Any], list[str]]:
+    """Watched heist titles, 30 weak normal movies and 10 strong Christmas matches."""
+    library: list[dict[str, Any]] = [
+        _title("movie:1", "movie", "Loved Heist", genres=["Thriller"], overview="A crew plans a bank heist.", tmdb_id=1),
+        _title("movie:2", "movie", "Heist Two", genres=["Thriller"], overview="A crew plans a second bank heist.", tmdb_id=2),
+        _title("tv:10", "tv", "Loved Show", genres=["Crime"], overview="A chemistry teacher turns to crime.", tmdb_id=10),
+    ]
+    facts: dict[str, dict[str, Any]] = {
+        "movie:1": _facts("movie:1", "movie", 1, keywords=["heist", "crew"], genres=["Thriller"], cast=["Jane Doe"], collection_id=500, recommendations=[2], votes=5000, overview="A crew plans a bank heist."),
+        "movie:2": _facts("movie:2", "movie", 2, keywords=["heist", "crew"], genres=["Thriller"], cast=["Jane Doe"], collection_id=500, recommendations=[1], votes=4000, overview="A crew plans a second bank heist."),
+        "tv:10": _facts("tv:10", "tv", 10, keywords=["crime", "crew"], genres=["Crime"], cast=["Show Actor"], votes=6000, overview="A chemistry teacher turns to crime."),
+    }
+    holiday_keys: list[str] = []
+    for offset in range(30):
+        key = f"movie:{100 + offset}"
+        library.append(_title(key, "movie", f"Normal Movie {offset + 1}", genres=["Comedy"], overview="A small town story.", tmdb_id=100 + offset))
+        facts[key] = _facts(key, "movie", 100 + offset, keywords=["town"], genres=["Comedy"], cast=[f"Actor {offset}"], votes=80, overview="A small town story.")
+    for offset in range(10):
+        key = f"movie:{200 + offset}"
+        # Strong matches: the same signals as the watched heist film, and Christmas titles.
+        title_name = "Christmas Heist" if offset % 2 == 0 else f"Elf Story {offset}"
+        overview = "A crew plans a bank heist at Christmas." if offset % 3 != 0 else "A human elf goes to New York at Christmas."
+        library.append(_title(key, "movie", title_name, genres=["Thriller"], overview=overview, tmdb_id=200 + offset))
+        facts[key] = _facts(
+            key, "movie", 200 + offset,
+            keywords=["heist", "crew", "christmas"], genres=["Thriller"], cast=["Jane Doe"],
+            collection_id=500, recommendations=[1], votes=5000, overview=overview,
+        )
+        holiday_keys.append(key)
+    payload: dict[str, Any] = {
+        "library_titles": library,
+        "tmdb_facts": facts,
+        "viewing": {
+            "events": [
+                _event("e1", "movie:1", "2025-09-01T20:00:00Z"),
+                _event("e2", "movie:2", "2025-09-02T20:00:00Z"),
+                _event("e3", "tv:10", "2025-09-03T20:00:00Z", media_type="tv"),
+            ],
+            "titles": {},
+        },
+        "household": {},
+        "allowed_title_keys": None,
+        "blocked_title_keys": [],
+    }
+    return payload, holiday_keys
+
+
+def test_detection_is_narrow_title_collection_genre_or_overview_backed_keyword() -> None:
+    # Title, collection or genre says Christmas.
+    assert seasonality.is_seasonal_title({"title": "Christmas Heist"}, {}) is True
     assert seasonality.is_seasonal_title({"title": "A Christmas Story"}, {"keywords": ["family"]}) is True
-    assert seasonality.is_seasonal_title({"title": "Holiday Road"}, {"genres": ["Holiday"]}) is True
-    assert seasonality.is_seasonal_title({"title": "New Year's Eve Party"}, {"keywords": ["party"]}) is True
     assert seasonality.is_seasonal_title({"title": "Xmas Rush"}, {"keywords": []}) is True
-    assert seasonality.is_seasonal_title({"title": "Santa Claus Returns"}, {"keywords": []}) is True
-    # Not a title list: ordinary titles are not seasonal.
-    assert seasonality.is_seasonal_title({"title": "The Matrix"}, {"keywords": ["heist", "crew"]}) is False
-    assert seasonality.is_seasonal_title({"title": "Christmas Story"}, {}) is True
-    # Whole words only: a word that merely contains a term does not count.
-    assert seasonality.has_seasonal_term("christmassy parade") is False
-    assert seasonality.has_seasonal_term("Christmas parade") is True
-    assert seasonality.has_seasonal_term("") is False
+    assert seasonality.is_seasonal_title({"title": "Santa Claus Returns"}, {}) is True
+    assert seasonality.is_seasonal_title({"title": "Ordinary"}, {"collection_name": "Christmas Classics Collection"}) is True
+    assert seasonality.is_seasonal_title({"title": "Ordinary", "genres": ["Christmas"]}, {}) is True
+
+    # Known titles whose name does not say it, caught by a Christmas keyword backed by the overview.
+    for name, overview in (
+        ("Home Alone", "A boy is left behind when his family leaves for Christmas vacation."),
+        ("Home Alone 2: Lost in New York", "Kevin goes to New York for Christmas and meets burglars."),
+        ("Elf", "A human raised as an elf travels to New York at Christmas."),
+        ("The Grinch", "The Grinch plots to ruin Christmas for the town."),
+        ("It's a Wonderful Life", "An angel visits a man on Christmas Eve."),
+    ):
+        assert seasonality.is_seasonal_title(
+            {"title": name}, {"keywords": ["christmas"], "overview": overview}
+        ) is True
+
+    # An incidental Christmas keyword alone is not enough.
+    assert seasonality.is_seasonal_title(
+        {"title": "Random Movie"}, {"keywords": ["christmas", "bank"], "overview": "A bank heist in the city."}
+    ) is False
+
+    # Generic holiday / new year words are not evidence by themselves (Coco-like, Gump-like).
+    assert seasonality.is_seasonal_title(
+        {"title": "Coco"}, {"keywords": ["holiday", "family", "music"], "overview": "A boy journeys to the land of the dead on Dia de los Muertos."}
+    ) is False
+    assert seasonality.is_seasonal_title(
+        {"title": "Forrest Gump"}, {"keywords": ["new year", "vietnam", "holiday"], "overview": "A man's life across the decades."}
+    ) is False
+    assert seasonality.is_seasonal_title(
+        {"title": "Summer Holiday"}, {"keywords": ["holiday"], "overview": "A holiday in Rome for New Year."}
+    ) is False
+    assert seasonality.is_seasonal_title(
+        {"title": "New Year's Eve Party"}, {"keywords": ["new year"], "overview": "A New Year's Eve party in the city."}
+    ) is False
+    assert seasonality.is_seasonal_title(
+        {"title": "Anora"}, {"keywords": ["new year", "holiday"], "overview": "A young woman's whirlwind story in New York."}
+    ) is False
+
+    # Whole words only.
+    assert seasonality.has_christmas_term("christmassy parade") is False
+    assert seasonality.has_christmas_term("Christmas parade") is True
+    assert seasonality.has_christmas_term("") is False
 
 
-def test_season_window_is_november_december_and_january_is_out_of_season() -> None:
+def test_season_window_is_1_november_to_1_january_inclusive_in_the_server_timezone() -> None:
     assert seasonality.is_in_season(DECEMBER) is True
     assert seasonality.is_in_season(JANUARY) is False
     for month in (2, 3, 6, 7, 10):
         ts = datetime(2026, month, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp()
         assert seasonality.is_in_season(ts) is False
-    november = datetime(2025, 11, 1, 0, 0, 0, tzinfo=timezone.utc).timestamp()
-    assert seasonality.is_in_season(november) is True
+    for ts in (
+        datetime(2025, 11, 1, 0, 30, 0, tzinfo=timezone.utc).timestamp(),
+        datetime(2026, 1, 1, 23, 30, 0, tzinfo=timezone.utc).timestamp(),
+    ):
+        assert seasonality.is_in_season(ts) is True
+    assert seasonality.is_in_season(datetime(2026, 1, 2, 0, 30, 0, tzinfo=timezone.utc).timestamp()) is False
+    assert seasonality.is_in_season(datetime(2025, 10, 31, 23, 30, 0, tzinfo=timezone.utc).timestamp()) is False
     # Missing date: no out-of-season state, nothing damped.
     assert seasonality.is_in_season(None) is True
     assert seasonality.is_in_season(0) is True
 
+    # The window follows the server time zone (TZ setting), not UTC months:
+    jan2_early_utc = datetime(2027, 1, 2, 4, 30, 0, tzinfo=timezone.utc).timestamp()
+    assert seasonality.is_in_season(jan2_early_utc, tz=timezone.utc) is False
+    assert seasonality.is_in_season(jan2_early_utc, tz=timezone(timedelta(hours=-5))) is True  # Jan 1 23:30 local
+    assert seasonality.is_in_season(jan2_early_utc, tz=ZoneInfo("America/New_York")) is True
+    nov1_early_utc = datetime(2025, 11, 1, 3, 0, 0, tzinfo=timezone.utc).timestamp()
+    assert seasonality.is_in_season(nov1_early_utc, tz=timezone.utc) is True
+    assert seasonality.is_in_season(nov1_early_utc, tz=timezone(timedelta(hours=-5))) is False  # Oct 31 22:00 local
 
-def test_seasonal_penalties_only_hit_seasonal_titles_outside_the_window() -> None:
+
+def test_seasonal_penalties_only_hit_christmas_titles_outside_the_window() -> None:
     titles = [{"title": "Christmas Heist"}, {"title": "The Matrix"}]
-    facts = [{"keywords": ["christmas"]}, {"keywords": ["heist"]}]
+    facts = [{"keywords": ["christmas"], "overview": "A heist at Christmas."}, {"keywords": ["heist"]}]
     assert seasonality.seasonal_penalties(titles, facts, JANUARY) == [
         seasonality.OUT_OF_SEASON_PENALTY,
         0.0,
     ]
     assert seasonality.seasonal_penalties(titles, facts, DECEMBER) == [0.0, 0.0]
     assert seasonality.damp_scores([2.0, 0.5], [1.0, 0.0]) == [1.0, 0.5]
+    # The penalty covers the whole recipe span: six clipped groups of 4.0 each way.
+    assert seasonality.OUT_OF_SEASON_PENALTY >= 48.0
 
 
-def test_recipe_out_of_season_damping_drops_the_holiday_title_in_january_only() -> None:
+def test_recipe_out_of_season_damping_drops_the_christmas_title_in_january_only() -> None:
     _library, _facts_map, payload = _seasonal_fixture()
 
     undamped = score_recipe(payload, username="alex", reference_ts=JANUARY)
@@ -173,8 +279,6 @@ def test_recipe_out_of_season_damping_drops_the_holiday_title_in_january_only() 
     assert "movie:30" in by_key_undamped and "movie:31" in by_key_undamped
     assert "seasonal_penalty" not in by_key_undamped["movie:30"]
     assert by_key_undamped["movie:30"]["score"] == pytest.approx(by_key_undamped["movie:31"]["score"])
-    # Tie broken by key: the Christmas title sits above the identical normal title undamped.
-    assert by_key_undamped["movie:30"]["rank"] < by_key_undamped["movie:31"]["rank"]
 
     january = score_recipe(payload, username="alex", reference_ts=JANUARY, damp_out_of_season=True)
     by_key_january = {item["title_key"]: item for item in january["titles"]}
@@ -183,11 +287,12 @@ def test_recipe_out_of_season_damping_drops_the_holiday_title_in_january_only() 
     assert by_key_january["movie:30"]["score"] == pytest.approx(
         by_key_undamped["movie:30"]["score"] - seasonality.OUT_OF_SEASON_PENALTY
     )
+    # movie:31 only mentions Christmas in its overview with no Christmas keyword/title: untouched.
     assert "seasonal_penalty" not in by_key_january["movie:31"]
     assert by_key_january["movie:31"]["score"] == pytest.approx(by_key_undamped["movie:31"]["score"])
     assert by_key_january["movie:30"]["rank"] > by_key_january["movie:31"]["rank"]
 
-    # In December the same rule changes nothing: the holiday title is in season.
+    # In December the same rule changes nothing: the Christmas title is in season.
     december = score_recipe(payload, username="alex", reference_ts=DECEMBER, damp_out_of_season=True)
     by_key_december = {item["title_key"]: item for item in december["titles"]}
     assert "seasonal_penalty" not in by_key_december["movie:30"]
@@ -200,9 +305,8 @@ def test_recipe_out_of_season_damping_drops_the_holiday_title_in_january_only() 
 
 
 def test_recipe_out_of_season_damping_also_applies_to_starter_lists() -> None:
-    library, facts, payload = _seasonal_fixture()
-    thin_viewing = {"events": [], "titles": {}}
-    payload["viewing"] = thin_viewing
+    _library, _facts, payload = _seasonal_fixture()
+    payload["viewing"] = {"events": [], "titles": {}}
     undamped = score_recipe(payload, username="alex", reference_ts=JANUARY)
     assert undamped["starter_list"] is True
     by_key_undamped = {item["title_key"]: item for item in undamped["titles"]}
@@ -215,6 +319,75 @@ def test_recipe_out_of_season_damping_also_applies_to_starter_lists() -> None:
         by_key_undamped["movie:30"]["score"] - seasonality.OUT_OF_SEASON_PENALTY
     )
     assert "seasonal_penalty" not in by_key_damped["movie:31"]
+
+
+def test_january_list_with_ten_strong_christmas_matches_keeps_at_most_one_in_top_20() -> None:
+    payload, holiday_keys = _acceptance_fixture()
+    undamped = score_recipe(payload, username="alex", reference_ts=JANUARY)
+    undamped_top = [item["title_key"] for item in sorted(undamped["titles"], key=lambda item: item["rank"])[:20]]
+    # Meaningful test: without damping the Christmas matches fill the top 20.
+    assert sum(1 for key in holiday_keys if key in undamped_top) >= 5
+
+    january = score_recipe(payload, username="alex", reference_ts=JANUARY, damp_out_of_season=True)
+    january_top = [item["title_key"] for item in sorted(january["titles"], key=lambda item: item["rank"])[:20]]
+    assert sum(1 for key in holiday_keys if key in january_top) <= 1
+
+    # December is unchanged: every score and rank matches the undamped call.
+    december_undamped = score_recipe(payload, username="alex", reference_ts=DECEMBER)
+    december = score_recipe(payload, username="alex", reference_ts=DECEMBER, damp_out_of_season=True)
+    assert [(i["title_key"], round(i["score"], 9), i["rank"]) for i in december["titles"]] == [
+        (i["title_key"], round(i["score"], 9), i["rank"]) for i in december_undamped["titles"]
+    ]
+    assert all("seasonal_penalty" not in item for item in december["titles"])
+
+
+def test_coco_and_gump_like_titles_are_untouched_in_january() -> None:
+    payload, _holiday_keys = _acceptance_fixture()
+    payload["library_titles"].append(
+        _title("movie:900", "movie", "Coco", genres=["Animation"], overview="A boy journeys to the land of the dead.", tmdb_id=900)
+    )
+    payload["tmdb_facts"]["movie:900"] = _facts(
+        "movie:900", "movie", 900,
+        keywords=["holiday", "family", "music"], genres=["Animation"], cast=["Jane Doe"], votes=5000,
+        overview="A boy journeys to the land of the dead on Dia de los Muertos.",
+    )
+    payload["library_titles"].append(
+        _title("movie:901", "movie", "Forrest Gump", genres=["Drama"], overview="A man's life across the decades.", tmdb_id=901)
+    )
+    payload["tmdb_facts"]["movie:901"] = _facts(
+        "movie:901", "movie", 901,
+        keywords=["new year", "holiday", "vietnam"], genres=["Drama"], cast=["Drama Actor"], votes=3000,
+        overview="A man's life across the decades.",
+    )
+    undamped = {i["title_key"]: i for i in score_recipe(payload, username="alex", reference_ts=JANUARY)["titles"]}
+    damped = {
+        i["title_key"]: i
+        for i in score_recipe(payload, username="alex", reference_ts=JANUARY, damp_out_of_season=True)["titles"]
+    }
+    for key in ("movie:900", "movie:901"):
+        assert "seasonal_penalty" not in damped[key]
+        assert damped[key]["score"] == pytest.approx(undamped[key]["score"])
+
+
+def test_person_who_watches_christmas_in_summer_keeps_the_christmas_titles() -> None:
+    payload, holiday_keys = _acceptance_fixture()
+    # This person watched a Christmas film in June: their own history shows out-of-season interest.
+    payload["library_titles"].append(
+        _title("movie:99", "movie", "Christmas Past", genres=["Comedy"], overview="A family Christmas comedy.", tmdb_id=99)
+    )
+    payload["tmdb_facts"]["movie:99"] = _facts(
+        "movie:99", "movie", 99, keywords=["christmas"], genres=["Comedy"], votes=500, overview="A family Christmas comedy."
+    )
+    payload["viewing"]["events"].append(_event("summer", "movie:99", "2025-06-15T20:00:00Z"))
+
+    undamped = score_recipe(payload, username="alex", reference_ts=JANUARY)
+    damped = score_recipe(payload, username="alex", reference_ts=JANUARY, damp_out_of_season=True)
+    undamped_scores = {i["title_key"]: round(i["score"], 9) for i in undamped["titles"]}
+    damped_scores = {i["title_key"]: round(i["score"], 9) for i in damped["titles"]}
+    assert damped_scores == undamped_scores
+    assert all("seasonal_penalty" not in item for item in damped["titles"])
+    damped_top = [i["title_key"] for i in sorted(damped["titles"], key=lambda item: item["rank"])[:20]]
+    assert any(key in damped_top for key in holiday_keys)
 
 
 def test_seasonal_judge_variant_exists_and_product_switch_defaults_off() -> None:

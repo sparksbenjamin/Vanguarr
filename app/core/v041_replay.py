@@ -374,6 +374,7 @@ def evaluate_v041_replay(
     variants: Sequence[str] = ("RECIPE",),
     bootstrap_samples: int = 4000,
     include_targets: bool = False,
+    timezone: Any = None,
 ) -> dict[str, Any]:
     """Day-by-day replay matching V-041 prototype lab2.py/mix2.py."""
 
@@ -394,6 +395,9 @@ def evaluate_v041_replay(
     seasonal_variants = [name for name in requested_variants if name == "v041_recipe_seasonal"]
     tmdb_facts = export.get("tmdb_facts") if isinstance(export.get("tmdb_facts"), dict) else {}
     index = RecipeIndex(library_titles, tmdb_facts)
+    seasonal_flags = (
+        seasonality.seasonal_flags(index.titles, index.facts) if seasonal_variants else []
+    )
     library_by_key = {
         str(title["title_key"]): title for title in index.titles
     }
@@ -462,6 +466,14 @@ def evaluate_v041_replay(
             and parse_iso_timestamp(event.get("started_at")) > 0
             and _event_title_key(event)
         ]
+        user_holiday_stamps: list[float] = []
+        if seasonal_variants:
+            for event in real_events:
+                position = index.index_by_key.get(_event_title_key(event))
+                if position is not None and seasonal_flags[position]:
+                    user_holiday_stamps.append(
+                        parse_iso_timestamp(event.get("started_at"))
+                    )
         day_cache: dict[int, dict[str, Any]] = {}
         for target in targets:
             title_key = target["title_key"]
@@ -527,7 +539,7 @@ def evaluate_v041_replay(
                     candidates=candidate_dicts,
                 )
                 season_penalties = seasonality.seasonal_penalties(
-                    index.titles, index.facts, cutoff
+                    index.titles, index.facts, cutoff, tz=timezone
                 )
                 cache = {
                     "signals": signals,
@@ -541,11 +553,21 @@ def evaluate_v041_replay(
                 candidate_indices,
             )
             place_recipe = _place(recipe_scores, target_position)
-            seasonal_scores = seasonality.damp_scores(
-                recipe_scores,
-                [cache["season_penalties"][position] for position in candidate_indices],
-            )
-            place_seasonal = _place(seasonal_scores, target_position)
+            if seasonal_variants:
+                exempt = any(
+                    stamp < cutoff and not seasonality.is_in_season(stamp, tz=timezone)
+                    for stamp in user_holiday_stamps
+                )
+                effective_penalties = (
+                    [0.0] * index.n if exempt else cache["season_penalties"]
+                )
+                seasonal_scores = seasonality.damp_scores(
+                    recipe_scores,
+                    [effective_penalties[position] for position in candidate_indices],
+                )
+                place_seasonal = _place(seasonal_scores, target_position)
+            else:
+                place_seasonal = place_recipe
             baseline_scores = cache["baseline_scores"]
             baseline_vector = [
                 float(baseline_scores.get(key, 0.0)) for key in candidate_keys
@@ -694,6 +716,7 @@ def evaluate_v041_replay_file(
     variants: Sequence[str] = ("RECIPE",),
     bootstrap_samples: int = 4000,
     include_targets: bool = False,
+    timezone: Any = None,
 ) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         export = json.load(handle)
@@ -702,6 +725,7 @@ def evaluate_v041_replay_file(
         variants=variants,
         bootstrap_samples=bootstrap_samples,
         include_targets=include_targets,
+        timezone=timezone,
     )
 
 

@@ -372,9 +372,10 @@ def test_replay_default_report_is_privacy_safe_and_deterministic() -> None:
 
 def test_replay_offers_the_seasonal_variant_with_dated_damping() -> None:
     export = _export()
-    # The January target movie:4 is a holiday title (christmas keyword in its stored facts):
-    # out of season at its 5 January cutoff, so the seasonal variant damps it.
+    # The January target movie:4 is a Christmas title (christmas keyword backed by the
+    # overview): out of season at its 5 January cutoff, so the seasonal variant damps it.
     export["tmdb_facts"]["movie:4"]["keywords"] = ["heist", "crew", "christmas"]
+    export["tmdb_facts"]["movie:4"]["overview"] = "A crew plans a final bank heist at Christmas."
 
     base = evaluate_v041_replay(
         export, variants=("RECIPE",), bootstrap_samples=20, include_targets=True
@@ -409,6 +410,7 @@ def test_replay_offers_the_seasonal_variant_with_dated_damping() -> None:
     # December target tv:10 (cutoff 4 December) marked seasonal keeps its RECIPE place.
     december_export = _export()
     december_export["tmdb_facts"]["tv:10"]["keywords"] = ["crime", "crew", "christmas"]
+    december_export["tmdb_facts"]["tv:10"]["overview"] = "A crime drama about a crew at Christmas."
     december_rows = {
         (row["username"], row["title_key"]): row
         for row in evaluate_v041_replay(
@@ -429,6 +431,30 @@ def test_replay_offers_the_seasonal_variant_with_dated_damping() -> None:
         ["replay-v041", "--export", "export.json", "--variants", "v041_recipe_seasonal"]
     )
     assert parsed.variants == "v041_recipe_seasonal"
+
+
+def test_replay_seasonal_exemption_when_person_watches_christmas_out_of_season() -> None:
+    export = _export()
+    export["tmdb_facts"]["movie:4"]["keywords"] = ["heist", "crew", "christmas"]
+    export["tmdb_facts"]["movie:4"]["overview"] = "A crew plans a final bank heist at Christmas."
+    # Alex watched a Christmas film in June: their own history shows out-of-season interest,
+    # so the seasonal variant does not damp their January target.
+    export["tmdb_facts"]["movie:6"]["keywords"] = ["heist", "paris", "christmas"]
+    export["tmdb_facts"]["movie:6"]["overview"] = "A crew pulls a heist in Paris at Christmas."
+    export["users"][0]["viewing"]["events"].append(
+        _event("summer-christmas", "movie:6", "2025-06-15T20:00:00Z", share=0.9)
+    )
+    rows = {
+        (row["username"], row["title_key"]): row
+        for row in evaluate_v041_replay(
+            export,
+            variants=("v041_recipe_seasonal",),
+            bootstrap_samples=20,
+            include_targets=True,
+        )["targets"]
+    }
+    exempt_target = rows[("alex", "movie:4")]
+    assert exempt_target["place_v041_recipe_seasonal"] == exempt_target["place_RECIPE"]
 
 
 def test_replay_cli_parser_accepts_v041_replay_command() -> None:

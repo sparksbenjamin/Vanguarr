@@ -432,6 +432,22 @@ def _real_events(
     return result
 
 
+def _watches_christmas_out_of_season(
+    real_events: list[tuple[float, dict[str, Any], str]],
+    index: RecipeIndex,
+    season_flags: list[bool],
+    *,
+    tz: Any = None,
+) -> bool:
+    """True when a real play in the person's history is a Christmas title out of season."""
+    stamps: list[float] = []
+    for stamp, _event, title_key in real_events:
+        position = index.index_by_key.get(title_key)
+        if position is not None and season_flags[position]:
+            stamps.append(stamp)
+    return seasonality.watched_holidays_out_of_season(stamps, tz=tz)
+
+
 def _first_real_starts(
     events: list[dict[str, Any]],
     titles: dict[str, dict[str, Any]],
@@ -838,11 +854,14 @@ def score_recipe(
     reference_ts: float | None = None,
     blocked_override: set[str] | None = None,
     damp_out_of_season: bool = False,
+    tz: Any = None,
 ) -> dict[str, Any]:
     """Score candidates with the V-041 equal-weight six-group recipe.
 
-    ``damp_out_of_season`` (off by default) subtracts the seasonality penalty from holiday
-    titles outside November and December; see app/core/seasonality.py.
+    ``damp_out_of_season`` (off by default) subtracts the full-span seasonality penalty from
+    Christmas titles outside 1 November..1 January (server local time), unless the person's
+    own history already shows Christmas viewing outside the season; see
+    app/core/seasonality.py.
     """
 
     extracted = _extract_recipe_input(input_data, username)
@@ -856,17 +875,24 @@ def score_recipe(
     )
     if cutoff_ts is not None and cutoff_ts <= 0:
         cutoff_ts = None
-    season_penalties = (
-        seasonality.seasonal_penalties(index.titles, index.facts, effective_reference)
-        if damp_out_of_season
-        else [0.0] * index.n
-    )
     events, titles = _user_viewing(extracted["viewing"])
     real_events = _real_events(
         events,
         cutoff_ts=cutoff_ts,
         reference_ts=effective_reference,
     )
+    if damp_out_of_season:
+        season_flags = seasonality.seasonal_flags(index.titles, index.facts)
+        if seasonality.is_in_season(effective_reference, tz=tz) or _watches_christmas_out_of_season(
+            real_events, index, season_flags, tz=tz
+        ):
+            season_penalties = [0.0] * index.n
+        else:
+            season_penalties = [
+                seasonality.OUT_OF_SEASON_PENALTY if flag else 0.0 for flag in season_flags
+            ]
+    else:
+        season_penalties = [0.0] * index.n
     watched_before = {title_key for _stamp, _event, title_key in real_events}
     blocked = {
         str(key)
@@ -1192,6 +1218,7 @@ def _score_recipe_for_judge_context(
         candidate_title_keys=[str(title["title_key"]) for title in library_titles],
         cutoff_at=effective_context.get("cutoff"),
         damp_out_of_season=damp_out_of_season,
+        tz=effective_context.get("timezone"),
     )
     scores_by_key = {item["title_key"]: item for item in result["titles"]}
     ranked: list[tuple[dict[str, Any], float]] = []

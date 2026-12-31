@@ -416,6 +416,7 @@ def _evaluate_user_period(
             "full_history": history,
             "hearts": hearts,
             "cutoff": cutoff,
+            "timezone": Settings().timezone,
             "users": users or [],
             "metadata": metadata or {},
             "movielens": movielens,
@@ -858,6 +859,7 @@ def main(argv: list[str] | None = None) -> int:
                     if name.strip()
                 ],
                 bootstrap_samples=max(0, int(args.bootstrap_samples)),
+                timezone=Settings().timezone,
             )
         except V041ReplayRefused as exc:
             print(str(exc), file=sys.stderr)

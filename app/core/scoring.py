@@ -404,9 +404,11 @@ for _recipe_name in ("RECIPE", "v041_recipe"):
 VARIANTS["v041_recipe_seasonal"] = ScoringVariant(
     name="v041_recipe_seasonal",
     description=(
-        "V-041 RECIPE judged with out-of-season damping: holiday titles (Christmas/holiday "
-        "keywords, genres or title words from the stored facts) lose 1.0 score point outside "
-        "November and December of the replay cutoff; inside the season it equals RECIPE."
+        "V-041 RECIPE judged with out-of-season damping: Christmas titles (title, collection "
+        "or genre says Christmas, or a Christmas keyword backed by the overview) lose the full "
+        "score span (48 points, six clipped groups of 4.0) outside 1 November..1 January "
+        "server-local of the replay cutoff, unless the person's own history shows a Christmas "
+        "title watched out of season; inside the season it equals RECIPE."
     ),
     build_profile=baseline_build_profile,
     rank_candidates=rank_recipe_seasonal_default,

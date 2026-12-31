@@ -731,9 +731,10 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         label="Damp Out-Of-Season Holiday Titles",
         group="Tuning",
         description=(
-            "Off by default. When on, the V-041 recipe lists subtract a fixed penalty from "
-            "Christmas and holiday titles outside November and December when the list is built. "
-            "The change is judged on a replay first (variant v041_recipe_seasonal) and does "
+            "Off by default. When on, the V-041 recipe lists push Christmas titles out of the "
+            "top of the list (full-span penalty) outside 1 November..1 January server-local when "
+            "the list is built, unless the person's own history shows a Christmas title watched "
+            "out of season. Judged on a replay first (variant v041_recipe_seasonal); does "
             "nothing unless SCORING_VERSION is v041_recipe."
         ),
         input_type="checkbox",

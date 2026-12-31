@@ -297,21 +297,30 @@ Holiday titles can rank high in January from the normal signals (household rewat
 titles). The change is judged before it ships:
 
 * **Judge variant `v041_recipe_seasonal`** - the replay evaluates the V-041 recipe with
-  out-of-season damping: a holiday title loses 1.0 score point when the replay cutoff is
-  outside November and December (UTC); inside the season it equals `RECIPE`. Run it with
+  out-of-season damping: a Christmas title loses the full recipe score span (48.0 points;
+  the six clipped group z-scores span -24..+24), so it practically leaves the top 20 outside
+  the season. The season is 1 November to 1 January inclusive in the server's time zone
+  (`TZ`, the same locale/time zone the scheduler uses; the replay reads it from settings).
+  A person whose own real viewing history already includes a Christmas title watched outside
+  the season is exempt (no penalty for their list). Inside the season it equals `RECIPE`.
+  Run it with
   `python -m app.judge replay-v041 --export <v041-judge-export.json> --variants v041_recipe_seasonal`
   and compare against `RECIPE`.
 * **Product switch `seasonal_damping_enabled`** - off by default, under Settings > Tuning
   ("Damp Out-Of-Season Holiday Titles"). When on and `SCORING_VERSION` is `v041_recipe`, the
-  recipe lists subtract the same penalty from holiday titles outside November and December
-  (at the moment the list is built). It does nothing for other scoring versions or while the
-  switch is off.
+  recipe lists subtract the same penalty from Christmas titles outside the season (at the
+  moment the list is built), with the same personal exemption. It does nothing for other
+  scoring versions or while the switch is off.
 
 The season signal is data-driven from the stored facts, never a title list:
-`app/core/seasonality.py` looks for seasonal terms (Christmas, Xmas, Santa Claus, holiday,
-holidays, New Year) in the TMDb keywords and genres stored in `tmdb_facts`, the collection
-name, the library title's genres and its title. The penalty is one documented constant
-(`OUT_OF_SEASON_PENALTY = 1.0`) subtracted from the clipped total score.
+`app/core/seasonality.py` counts a title as a Christmas title when its title, collection name
+or a genre says so (Christmas/Xmas/Santa), or when a stored Christmas keyword is backed by
+the overview (the overview also says Christmas). An incidental Christmas keyword alone is
+not enough, and the generic words holiday(s) and new year are not evidence by themselves
+(titles such as Coco or Forrest Gump stay untouched). Titles whose name does not say
+Christmas (Home Alone 1 and 2, Elf, The Grinch, It's a Wonderful Life) are caught by their
+overview-backed Christmas keyword. The penalty is one documented constant
+(`OUT_OF_SEASON_PENALTY = 48.0`).
 
 The first fill gates the switch and is a one-time milestone: until every library title has its
 TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback

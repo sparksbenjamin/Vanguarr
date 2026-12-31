@@ -445,6 +445,7 @@ async def refresh_v041_lists(
                 # Only when the switch is on (default off): judge first with v041_recipe_seasonal.
                 score_kwargs["damp_out_of_season"] = True
                 score_kwargs["reference_ts"] = current.replace(tzinfo=timezone.utc).timestamp()
+                score_kwargs["tz"] = getattr(settings, "timezone", None)
             result = score(recipe_input, **score_kwargs)
             candidates = [item for item in (result.get("titles") or []) if isinstance(item, dict)]
             stored = _store_suggested_snapshot(
