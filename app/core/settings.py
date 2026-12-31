@@ -109,6 +109,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     global_exclusions: str = "No Horror,No Reality TV"
     scoring_version: str = "baseline"
+    seasonal_damping_enabled: bool = True
     request_threshold: float = 0.72
     decision_ai_weight_percent: int = 25
     scheduler_enabled: bool = True
@@ -724,6 +725,19 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         ),
         input_type="select",
         choices=SCORING_VERSION_OPTIONS,
+    ),
+    SettingFieldDefinition(
+        key="seasonal_damping_enabled",
+        label="Damp Out-Of-Season Holiday Titles",
+        group="Tuning",
+        description=(
+            "On by default whenever SCORING_VERSION is v041_recipe (does nothing for other "
+            "scoring versions). The V-041 recipe lists push Christmas titles out of the top of "
+            "the list (full-span penalty) outside 1 November..1 January server-local when the "
+            "list is built, unless the person's own history shows a Christmas title watched "
+            "out of season. Judged on a replay with variant v041_recipe_seasonal."
+        ),
+        input_type="checkbox",
     ),
     SettingFieldDefinition(
         key="global_exclusions",

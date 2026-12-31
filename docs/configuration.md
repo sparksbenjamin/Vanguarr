@@ -291,6 +291,37 @@ everyone else's local sessions still provide household signals. Profile Architec
 Library Sync each run one recipe refresh at the end for the people they processed, with the
 per-user access reads batched (at most 3 at a time), instead of one refresh per person.
 
+## Out-Of-Season Holiday Damping
+
+Holiday titles can rank high in January from the normal signals (household rewatches, similar
+titles). The change is judged before it ships:
+
+* **Judge variant `v041_recipe_seasonal`** - the replay evaluates the V-041 recipe with
+  out-of-season damping: a Christmas title loses the full recipe score span (48.0 points;
+  the six clipped group z-scores span -24..+24), so it practically leaves the top 20 outside
+  the season. The season is 1 November to 1 January inclusive in the server's time zone
+  (`TZ`, the same locale/time zone the scheduler uses; the replay reads it from settings).
+  A person whose own real viewing history already includes a Christmas title watched outside
+  the season is exempt (no penalty for their list). Inside the season it equals `RECIPE`.
+  Run it with
+  `python -m app.judge replay-v041 --export <v041-judge-export.json> --variants v041_recipe_seasonal`
+  and compare against `RECIPE`.
+* **Product switch `seasonal_damping_enabled`** - on by default, under Settings > Tuning
+  ("Damp Out-Of-Season Holiday Titles"); it only does anything when `SCORING_VERSION` is
+  `v041_recipe`. On, the recipe lists subtract the same penalty from Christmas titles outside
+  the season (at the moment the list is built), with the same personal exemption. Turn it
+  off to stop damping while keeping the recipe.
+
+The season signal is data-driven from the stored facts, never a title list:
+`app/core/seasonality.py` counts a title as a Christmas title when its title, collection name
+or a genre says so (Christmas/Xmas/Santa), or when the stored overview says Christmas and the
+stored keywords include a Christmas term or `holiday`/`holidays`. An overview alone is not
+enough, an incidental keyword without an overview is not enough, and the generic words
+holiday(s) and new year are not evidence by themselves (titles such as Coco or Forrest Gump
+stay untouched). Titles whose name does not say Christmas (Home Alone 1 and 2, Elf,
+The Grinch, It's a Wonderful Life) are caught by their overview-backed keywords. The penalty
+is one documented constant (`OUT_OF_SEASON_PENALTY = 48.0`).
+
 The first fill gates the switch and is a one-time milestone: until every library title has its
 TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback
 Reporting import has caught up, the refresh returns `waiting`, keeps today's lists in place and

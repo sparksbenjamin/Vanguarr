@@ -204,6 +204,15 @@ the older path keeps working. A refresh for one person only reads that person fr
 for everyone they processed instead of one per person. Switching the scoring version rebuilds the lists immediately -
 with the recipe when switched on, with today's path when switched back.
 
+Out-of-season Christmas titles are a judged change: the replay variant
+`v041_recipe_seasonal` detects Christmas titles from the stored facts (title, collection or
+genre says Christmas, or the overview says Christmas with a Christmas or holiday/holidays
+keyword; generic holiday/new-year words alone and overview- or keyword-only matches do not
+count) and pushes them out of the top of the list outside 1 November..1 January
+server-local, unless the person's own history shows a Christmas title watched out of season;
+inside the season it matches `RECIPE`. The product switch (`seasonal_damping_enabled`) is on
+by default and only takes effect through the V-041 recipe list path.
+
 Parental limits are enforced before any list is built: for a limited Jellyfin account, titles
 above its limit or without a usable rating (library `OfficialRating`, else the TMDb
 certification stored with the facts) are dropped from the V-041 allowed keys and from today's
