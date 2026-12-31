@@ -243,6 +243,46 @@ still fail closed on unknown ratings), and the status page shows "first fill don
 titles waiting for facts". Until item details arrive an episode cannot be tied to its show, so
 it is skipped rather than counted as a title of its own.
 
+## List Reasons (V-037 part D)
+
+`List Reasons Enabled` (default off) adds a separate background pass that decorates the list
+rows after a refresh has already written and returned its Suggested For You and Stremio lists.
+For each shown title it asks the configured model for one short "Because you watched X: ..."
+line using only the score parts and facts passed in. Only eligible own-history titles are
+offered: movies watched for at least half their runtime and shows with at least two real
+episodes; for each shown title the few watched titles that drove its score (same franchise,
+shared people, TMDb related, theme match) come first, then the most watched and recent titles
+- never an alphabet cut. The model must take the watched title the built-in reason already
+chose (`builtin_watched_title`, still the at-most-3 spread chosen for the stored list),
+lead with it, stay at or under 110 characters and never cite vote counts, ratings or
+numbered scores. With an empty history
+no line may claim watching or liking and popularity boilerplate ("Popular in the household",
+"TMDb favorite") is rejected; the model instead describes what the title is from its facts
+(year, media type, genres, overview). Every quoted, based-on or unquoted library title in
+the line is checked (shown-title words and franchise words of the shown title are fine);
+one-word library titles match only when quoted or capitalized in the middle of a sentence
+and not part of the shown title or a capitalized name in its overview, so ordinary words
+like If, Up, Home and Family do not reject good lines, while longer titles stay strict.
+Before checking, the spans of the shown title and offered watched titles are removed from
+the line first (longest first), so a library title inside an allowed one no longer rejects
+it; a title inside a word or lower-case common word never counts. One compiled library-title
+matcher is built per run (not per line), and cached lines whose inputs did not change skip
+validation for speed. The matched title is logged in `matched_titles`. Neutral wording is enforced for shared/limited
+accounts (no kids/family claims, no other usernames, no other person's viewing), and a
+missing, empty, failed, leaking or unverifiable answer leaves the existing code-made reason
+in place — which itself names the watched title when it can ("Same franchise as X", "With
+`<person>` from Y", "Because you watched Z", "From the creator of X") instead of vote counts
+or ratings. Rejection counts by reason code are returned in the task detail and logged per
+account so failures can be inspected without loosening the checks. Verified answers are
+cached in `list_reason_cache` by title plus reason inputs (facts, score parts, offered watched
+titles, model, prompt version), so a daily run asks the model only for new list entries or
+titles whose inputs changed; rejected lines for the same inputs are remembered for 7 days
+instead of being asked daily. The original code-made reason is kept in the stored payload for
+stable inputs and fallback. Accounts are processed at most 3 at a time. The model limit is 4000 tokens with one logged retry at 8000
+when the answer is empty. The pass updates only reasons (the SuggestedMedia `reasoning` column
+and Stremio payload `reason`) and never changes list order, membership or the refresh's
+timing.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.
