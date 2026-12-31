@@ -35,6 +35,17 @@ If you want the shortest route from "nothing installed" to "I can browse suggest
 
 After that, look for `Suggested Movies` and `Suggested Shows` in Jellyfin.
 
+## Which Build Is For Which Jellyfin Server
+
+The plugin is built once per Jellyfin line from the same source, and each build ships as its own zip:
+
+* Jellyfin 10.11: the `net9.0` build against the Jellyfin 10.11 packages, `targetAbi` `10.11.0`, packaged as `vanguarr-<plugin version>-jf10.11.zip`
+* Jellyfin 12.3: the `net10.0` build against the Jellyfin 12.3 packages, `targetAbi` `12.3.0`, packaged as `vanguarr-<plugin version>-jf12.3.zip`
+
+Install the zip that matches your Jellyfin server version. Each zip contains only that build's `Vanguarr.dll`.
+
+A Jellyfin 12.3 server also accepts the 10.11 entry, because a catalog entry fits every server at or above its `targetAbi`. When more than one entry fits, Jellyfin installs the highest plugin version, so the 12.3 build carries the higher version number and is the one a 12.3 server picks.
+
 ## Manual Install
 
 If you prefer to add the plugin repo directly in Jellyfin:
@@ -147,11 +158,13 @@ If you are testing from a local checkout, Jellyfin can also read a hosted copy o
 * [`jellyfin-plugin/manifest.json`](../jellyfin-plugin/manifest.json)
 * [`jellyfin-plugin/dist/vanguarr-1.2.5.0.zip`](../jellyfin-plugin/dist/vanguarr-1.2.5.0.zip)
 
-To rebuild the plugin zip locally:
+To rebuild the plugin zips locally:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\jellyfin-plugin\package.ps1
 ```
+
+That builds both targets and writes one zip per Jellyfin version (`vanguarr-<plugin version>-jf10.11.zip` and `vanguarr-<plugin version>-jf12.3.zip`), printing the `targetAbi`, plugin version and MD5 checksum for each.
 
 </details>
 
