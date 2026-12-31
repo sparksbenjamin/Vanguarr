@@ -429,6 +429,40 @@ def test_viewing_record_aggregates_per_person_and_title(tmp_path) -> None:
     assert {item["title"]: item for item in later["people"]["alice"]["titles"]}["Heat"]["status"] == "dropped"
 
 
+def test_item_details_backfill_fills_every_pending_item_in_one_run(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    total = 310  # more than the old 300-sessions-per-run cap
+    with harness.session_factory() as session:
+        for index in range(total):
+            item_id = f"bbbbbbbb-bbbb-bbbb-bbbb-{index:012d}"
+            session.add(
+                PlaybackSession(
+                    source="playback_reporting",
+                    source_key=f"pr:{index + 1}",
+                    username="alice",
+                    item_id=item_id,
+                    item_type="Movie",
+                    kind="movie",
+                    title=f"Movie {index}",
+                    started_at=datetime(2026, 12, 30, 20, 0, 0),
+                    duration_seconds=3600,
+                )
+            )
+            harness.jf.items[item_id] = item_detail(item_id, runtime=7200)
+        session.commit()
+    assert viewing_record.count_pending_item_details(harness.service) == total
+
+    result = harness.run(datetime(2026, 12, 31, 12, 0, 0))
+    assert result["status"] == "success"
+    assert result["detail"]["metadata_resolved"] == total
+    assert viewing_record.count_pending_item_details(harness.service) == 0
+    sessions = harness.rows(PlaybackSession)
+    assert all(row.runtime_seconds == 7200 for row in sessions)
+    # Distinct items were looked up in batches of 50.
+    assert len(harness.jf.item_calls) == (total + 49) // 50
+    assert all(len(batch) <= 50 for batch in harness.jf.item_calls)
+
+
 def test_autoplay_chains_are_flagged(tmp_path) -> None:
     harness = Harness(tmp_path, timezone="UTC")
     episodes = {

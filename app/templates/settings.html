@@ -19,6 +19,16 @@
     </div>
   </section>
 
+  {% if v041_fill and not v041_fill.complete %}
+  <section class="surface rounded-[1.45rem] px-5 py-4" data-v041-fill-note>
+    <p class="panel-kicker">V-041 First Fill In Progress</p>
+    <p class="mt-2 text-sm leading-6 text-[var(--text-soft)]">
+      {{ v041_fill.facts_pending }} library title(s) still need TMDb facts and {{ v041_fill.details_pending }} session(s) still need item details.
+      Lists stay on today's scoring until the first fill is complete; the reference lists will not switch to the V-041 recipe before then.
+    </p>
+  </section>
+  {% endif %}
+
   {% if settings_page.kind == "fields" %}
   <form class="space-y-5" method="post" action="/settings/save">
     <input type="hidden" name="settings_section_slug" value="{{ settings_page.slug }}" />

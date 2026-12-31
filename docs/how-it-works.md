@@ -191,6 +191,12 @@ produced it, and a counter shows how many started titles had been on a shown lis
 use decides which scoring wins. While the recipe version is not active, the fast path does
 nothing and today's suggestion refresh keeps running unchanged.
 
+After an upgrade the first fill runs to completion in one paced background pass (TMDb facts for
+every library title, Jellyfin item details for every session) instead of dripping out over days,
+and the lists are held on today's scoring until it is complete - the settings page shows the
+remaining counts. Until item details arrive an episode cannot be tied to its show, so it is
+skipped rather than counted as a title of its own.
+
 ## Why The Profiles Matter
 
 Vanguarr is designed around durable user state instead of temporary recommendations.

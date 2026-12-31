@@ -52,7 +52,8 @@ LAST_SOURCE_KEY = "last_source"
 PLUGIN_PAGE_SIZE = 500
 MAX_PLUGIN_ROWS_PER_RUN = 4000
 MAX_ITEM_LOOKUP_BATCH = 50
-MAX_ITEM_LOOKUPS_PER_RUN = 300
+MAX_ITEM_LOOKUPS_PER_RUN = 300  # legacy cap kept for callers; None (default) fills to completion
+LOOKUP_PAUSE_SECONDS = 0.05
 MAX_IMPRESSION_CHECKS_PER_RUN = 500
 IMPRESSION_PLAY_WINDOW_DAYS = 120
 
@@ -506,71 +507,103 @@ async def _record_active_sessions(
 # Metadata lookups (runtime, series) and autoplay marking
 
 
-async def _resolve_item_metadata(service: Any, *, limit: int = MAX_ITEM_LOOKUPS_PER_RUN) -> int:
-    """Fill runtime/series on sessions from Jellyfin item details; 0 runtime means 'not found'."""
+async def _resolve_item_metadata(
+    service: Any,
+    *,
+    limit: int | None = None,
+    sleep: Any = None,
+) -> int:
+    """Fill runtime/series on sessions from Jellyfin item details; 0 runtime means 'not found'.
+
+    The first fill runs to completion in one paced background pass (no per-run cap unless a
+    caller passes limit); each batch is committed before the next request, so an interrupted run
+    resumes where it stopped.
+    """
+    import asyncio
+
+    pause_sleep = sleep or asyncio.sleep
     client = service._jellyfin_client()
     with service.session_scope() as session:
-        rows = list(
-            session.scalars(
-                select(PlaybackSession)
-                .where(
+        rows = session.execute(
+            select(PlaybackSession.item_id)
+            .where(
+                PlaybackSession.runtime_seconds.is_(None),
+                PlaybackSession.item_id != "",
+                PlaybackSession.kind.in_(("movie", "episode")),
+            )
+            .distinct()
+        )
+        item_ids: list[str] = []
+        seen: set[str] = set()
+        for (raw_item_id,) in rows:
+            item_id = str(raw_item_id or "").strip()
+            if not item_id or item_id in seen:
+                continue
+            seen.add(item_id)
+            item_ids.append(item_id)
+            if limit is not None and len(item_ids) >= max(1, int(limit)):
+                break
+    if not item_ids:
+        return 0
+
+    updated = 0
+    batches = range(0, len(item_ids), MAX_ITEM_LOOKUP_BATCH)
+    for start in batches:
+        batch = item_ids[start : start + MAX_ITEM_LOOKUP_BATCH]
+        try:
+            items = await client.get_items_by_ids(batch)
+        except (ClientConfigError, ExternalServiceError) as exc:
+            logger.info("Viewing record could not read item details yet: %s", exc)
+            break
+        details: dict[str, dict[str, Any]] = {}
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, dict):
+                details[normalize_item_id(item.get("Id"))] = item
+        if not details:
+            continue
+        with service.session_scope() as session:
+            rows = list(
+                session.scalars(
+                    select(PlaybackSession).where(
+                        PlaybackSession.runtime_seconds.is_(None),
+                        PlaybackSession.item_id.in_(list(details.keys())),
+                    )
+                )
+            )
+            for row in rows:
+                item = details.get(row.item_id) or {}
+                ticks = item.get("RunTimeTicks")
+                if isinstance(ticks, (int, float)) and ticks > 0:
+                    row.runtime_seconds = int(ticks // TICKS_PER_SECOND)
+                else:
+                    row.runtime_seconds = 0
+                series_id = normalize_item_id(item.get("SeriesId"))
+                if series_id and not row.series_id:
+                    row.series_id = series_id
+                series_name = str(item.get("SeriesName") or "").strip()
+                if series_name and not row.series_name:
+                    row.series_name = series_name[:255]
+                updated += 1
+        if start + MAX_ITEM_LOOKUP_BATCH < len(item_ids):
+            await pause_sleep(LOOKUP_PAUSE_SECONDS)
+    return updated
+
+
+def count_pending_item_details(service: Any) -> int:
+    """Sessions that still lack Jellyfin item details (runtime/series) and would be looked up."""
+    from sqlalchemy import func
+
+    with service.session_scope() as session:
+        return int(
+            session.scalar(
+                select(func.count(PlaybackSession.id)).where(
                     PlaybackSession.runtime_seconds.is_(None),
                     PlaybackSession.item_id != "",
                     PlaybackSession.kind.in_(("movie", "episode")),
                 )
-                .limit(limit * 4)
             )
+            or 0
         )
-    item_ids: list[str] = []
-    seen: set[str] = set()
-    for row in rows:
-        if row.item_id in seen:
-            continue
-        seen.add(row.item_id)
-        item_ids.append(row.item_id)
-        if len(item_ids) >= limit:
-            break
-    if not item_ids:
-        return 0
-
-    details: dict[str, dict[str, Any]] = {}
-    try:
-        for start in range(0, len(item_ids), MAX_ITEM_LOOKUP_BATCH):
-            batch = item_ids[start : start + MAX_ITEM_LOOKUP_BATCH]
-            for item in await client.get_items_by_ids(batch):
-                if isinstance(item, dict):
-                    details[normalize_item_id(item.get("Id"))] = item
-    except (ClientConfigError, ExternalServiceError) as exc:
-        logger.info("Viewing record could not read item details yet: %s", exc)
-        return 0
-    if not details:
-        return 0
-
-    updated = 0
-    with service.session_scope() as session:
-        rows = list(
-            session.scalars(
-                select(PlaybackSession).where(
-                    PlaybackSession.runtime_seconds.is_(None),
-                    PlaybackSession.item_id.in_(list(details.keys())),
-                )
-            )
-        )
-        for row in rows:
-            item = details.get(row.item_id) or {}
-            ticks = item.get("RunTimeTicks")
-            if isinstance(ticks, (int, float)) and ticks > 0:
-                row.runtime_seconds = int(ticks // TICKS_PER_SECOND)
-            else:
-                row.runtime_seconds = 0
-            series_id = normalize_item_id(item.get("SeriesId"))
-            if series_id and not row.series_id:
-                row.series_id = series_id
-            series_name = str(item.get("SeriesName") or "").strip()
-            if series_name and not row.series_name:
-                row.series_name = series_name[:255]
-            updated += 1
-    return updated
 
 
 def _mark_autoplay(service: Any) -> int:

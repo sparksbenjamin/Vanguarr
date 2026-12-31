@@ -265,6 +265,13 @@ feedback: how many started titles had been on a shown list before, plus the last
 (`POST /api/settings/v041-lists/run` starts one). While the recipe version is not active the
 path does nothing.
 
+The first fill gates the switch: until every library title has its TMDb facts and every session
+has its Jellyfin item details (runtime and show), the refresh returns `waiting`, keeps today's
+lists in place and the settings page shows a "V-041 First Fill In Progress" note with the
+remaining counts. Item details backfill to completion in one paced background pass (batches of
+50, saved per batch), so upcoming episodes join their show instead of appearing as their own
+title; an episode whose show cannot be identified is never emitted as a title.
+
 ## Runtime Data Layout
 
 Mount `./data` to `/data` if you want direct access to runtime artifacts.

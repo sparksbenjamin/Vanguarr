@@ -332,6 +332,11 @@ class VanguarrService:
 
         return v041_lists.build_list_feedback(self)
 
+    def get_v041_fill_status(self) -> dict[str, Any]:
+        """Whether the V-041 first fill (library facts and session item details) is complete."""
+
+        return v041_lists.fill_status(self)
+
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()
         if not cleaned_username:

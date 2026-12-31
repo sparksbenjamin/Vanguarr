@@ -370,6 +370,31 @@ def test_facts_fetched_cached_refreshed_slowly_and_imdb_only_resolved(tmp_path) 
     assert bounded["detail"]["due"] >= 2
 
 
+def test_first_fill_runs_to_completion_in_one_paced_run(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    titles = 305  # more than the old 300-per-run cap
+    for index in range(1, titles + 1):
+        harness.add_item(item_id=f"movie-{index}", title=f"Movie {index}", tmdb_id=index)
+        harness.tmdb.payloads[("movie", index)] = movie_payload(id=index, title=f"Movie {index}")
+
+    sleeps: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    t0 = datetime(2026, 12, 31, 3, 0, 0)
+    result = harness.run(t0, sleep=record_sleep)
+    assert result["status"] == "success"
+    assert result["detail"]["fetched"] == titles
+    assert result["detail"]["due"] == titles
+    assert result["detail"]["attempted"] == titles
+    # Paced between titles, but one single pass: no per-run cap leaves titles for later days.
+    assert len(sleeps) == titles - 1
+    assert set(sleeps) == {library_facts.FETCH_PAUSE_SECONDS}
+    assert harness.service.get_library_facts_snapshot()["with_facts"] == titles
+    assert library_facts.count_pending_facts(harness.service, now=t0) == 0
+
+
 def test_missing_and_failed_titles_and_a_tmdb_outage_pause(tmp_path) -> None:
     harness = Harness(tmp_path)
     harness.add_item(item_id="movie-missing", title="Missing", tmdb_id=999)

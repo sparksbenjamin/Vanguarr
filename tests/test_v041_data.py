@@ -487,6 +487,80 @@ async def viewing_merge_no_export(harness):
     return await harness.service.get_judge_export(now=datetime(2026, 12, 31, 0, 0, 0))
 
 
+def test_unresolved_episodes_never_become_their_own_title(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library_item(SERIES_ID, title="Band of Brothers", media_type="tv", tmdb_id=1396)
+    # Episode session whose show is not known yet (no series id, no series name): the episode
+    # name must never turn into a 'tv:slug:...' title of its own.
+    harness.add_session(
+        source_key="pr:1",
+        item_id=EP_ITEM,
+        kind="episode",
+        title="Band of Brothers S01E06",
+        series_id="",
+        series_name="",
+        duration=3600,
+        runtime=3600,
+    )
+    diagnostics: dict = {}
+    record = asyncio.run(
+        viewing_merge.build_merged_viewing(harness.service, diagnostics=diagnostics)
+    )
+    assert diagnostics["unresolved_episodes"] == 1
+    assert record["users"] == {}
+    assert "tv:slug:band-of-brothers-s01e06" not in json.dumps(record)
+
+    # Once the item details arrive (series id + name), the same episode joins its show.
+    with harness.session_factory() as session:
+        row = session.scalar(select(PlaybackSession).where(PlaybackSession.source_key == "pr:1"))
+        row.series_id = SERIES_ID
+        row.series_name = "Band of Brothers"
+        session.commit()
+    diagnostics = {}
+    record = asyncio.run(
+        viewing_merge.build_merged_viewing(harness.service, diagnostics=diagnostics)
+    )
+    assert diagnostics["unresolved_episodes"] == 0
+    event = record["users"]["alice"]["events"][0]
+    assert event["title_key"] == "tv:1396"
+    assert event["episode_key"] == f"tv:1396:item:{EP_ITEM}"
+
+    # A series name without a library row still gives a show key (never the episode name).
+    harness2 = Harness(tmp_path / "slug")
+    harness2.add_session(
+        source_key="pr:2",
+        item_id=EP_ITEM,
+        kind="episode",
+        title="Band of Brothers S01E06",
+        series_id="",
+        series_name="Band of Brothers",
+        duration=3600,
+        runtime=3600,
+    )
+    record2 = asyncio.run(viewing_merge.build_merged_viewing(harness2.service))
+    assert record2["users"]["alice"]["events"][0]["title_key"] == "tv:slug:band-of-brothers"
+
+    # History episodes without any series identity are skipped as unresolved too.
+    harness3 = Harness(tmp_path / "history")
+    harness3.jf.history[ALICE_ID] = [
+        {
+            "Id": EP_ITEM_NOSESSION,
+            "Name": "Orphan Episode",
+            "Type": "Episode",
+            "UserData": {"Played": True, "PlayCount": 1, "LastPlayedDate": "2026-12-01T21:00:00Z"},
+        }
+    ]
+    diagnostics = {}
+    record3 = asyncio.run(
+        viewing_merge.build_merged_viewing(
+            harness3.service, usernames=["alice"], diagnostics=diagnostics
+        )
+    )
+    assert diagnostics["unresolved_episodes"] == 0
+    assert diagnostics["history_skipped"] == 1
+    assert record3["users"].get("alice", {}).get("events", []) == []
+
+
 # ---------------------------------------------------------------------------
 # Library access, hard blocks, recipe input, judge export
 

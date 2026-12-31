@@ -37,8 +37,10 @@ REFRESH_DAYS = 180
 MISSING_REFRESH_DAYS = 30
 RETRY_AFTER_HOURS = 6
 MAX_ATTEMPTS = 3
-MAX_FETCHES_PER_RUN = 300
+# First fill runs to completion in one paced background pass (limit may still be passed to bound
+# a run explicitly). Daily runs only see titles that became due since, so they finish quickly.
 FETCH_PAUSE_SECONDS = 0.1
+PROGRESS_UPDATE_EVERY = 25
 KEYWORD_LIMIT = 12
 CAST_LIMIT = 8
 RECOMMENDATION_LIMIT = 20
@@ -460,7 +462,7 @@ async def run_library_facts(
 
     current = now or datetime.utcnow()
     pause_sleep = sleep or asyncio.sleep
-    max_fetches = max(1, int(limit if limit is not None else MAX_FETCHES_PER_RUN))
+    max_fetches = max(1, int(limit)) if limit is not None else None
 
     with service.session_scope() as session:
         task = service._start_task(session, ENGINE)
@@ -480,7 +482,7 @@ async def run_library_facts(
             due = _due_titles(library_titles, facts_rows, current)
 
         total_due = len(due)
-        planned = due[:max_fetches]
+        planned = due[:max_fetches] if max_fetches is not None else due
         service._update_task(
             task_id,
             status="running",
@@ -490,6 +492,18 @@ async def run_library_facts(
             current_label="",
             detail_payload={"due": total_due, **counts},
         )
+
+        def report_progress(index: int) -> None:
+            if (index + 1) % PROGRESS_UPDATE_EVERY and index + 1 != len(planned):
+                return
+            service._update_task(
+                task_id,
+                progress_current=index + 1,
+                progress_total=len(planned),
+                current_label="",
+                summary=f"{counts['fetched']} fetched, {counts['missing']} missing, {counts['failed']} failed.",
+                detail_payload={"due": total_due, **counts},
+            )
 
         consecutive_outages = 0
         for index, entry in enumerate(planned):
@@ -566,26 +580,13 @@ async def run_library_facts(
                         refresh_after=current + timedelta(days=MISSING_REFRESH_DAYS),
                         last_error=f"TMDb /find returned no {media_type} match for {imdb_id}.",
                     )
-                    service._update_task(
-                        task_id,
-                        progress_current=index + 1,
-                        progress_total=len(planned),
-                        current_label=str(entry.get("title") or "")[:120],
-                        summary=f"{counts['fetched']} fetched, {counts['missing']} missing, {counts['failed']} failed.",
-                        detail_payload={"due": total_due, **counts},
-                    )
+                    report_progress(index)
                     if index + 1 < len(planned):
                         await pause_sleep(FETCH_PAUSE_SECONDS)
                     continue
 
             if not tmdb_id:
-                service._update_task(
-                    task_id,
-                    progress_current=index + 1,
-                    progress_total=len(planned),
-                    current_label=str(entry.get("title") or "")[:120],
-                    detail_payload={"due": total_due, **counts},
-                )
+                report_progress(index)
                 continue
 
             try:
@@ -668,14 +669,7 @@ async def run_library_facts(
                     attempts=0,
                     last_error=None,
                 )
-            service._update_task(
-                task_id,
-                progress_current=index + 1,
-                progress_total=len(planned),
-                current_label=str(entry.get("title") or "")[:120],
-                summary=f"{counts['fetched']} fetched, {counts['missing']} missing, {counts['failed']} failed.",
-                detail_payload={"due": total_due, **counts},
-            )
+            report_progress(index)
             if index + 1 < len(planned):
                 await pause_sleep(FETCH_PAUSE_SECONDS)
 
@@ -713,6 +707,15 @@ async def run_library_facts(
 
 # ---------------------------------------------------------------------------
 # Snapshot for the settings page and the API
+
+
+def count_pending_facts(service: Any, now: datetime | None = None) -> int:
+    """How many library titles still need TMDb facts (missing, stale or retryable)."""
+    current = now or datetime.utcnow()
+    with service.session_scope() as session:
+        library_titles = collect_library_titles(session)
+        facts_rows = {row.title_key: row for row in session.scalars(select(LibraryFact))}
+    return len(_due_titles(library_titles, facts_rows, current))
 
 
 def build_snapshot(service: Any) -> dict[str, Any]:

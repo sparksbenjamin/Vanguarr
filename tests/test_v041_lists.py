@@ -9,9 +9,10 @@ from sqlalchemy.orm import sessionmaker
 from zoneinfo import ZoneInfo
 
 from app.api.base import ExternalServiceError
-from app.core import v041_lists, v041_scoring, viewing_record
+from app.core import library_facts, v041_lists, v041_scoring, viewing_record
 from app.core.db import Base
 from app.core.models import (
+    LibraryFact,
     LibraryMedia,
     ListImpression,
     PlaybackSession,
@@ -123,6 +124,30 @@ class Harness:
             )
             session.commit()
 
+    def complete_fill(self) -> None:
+        """Give every library title current TMDb facts so the V-041 fill counts as complete."""
+        from app.core.v041_contract import v041_title_key
+
+        now = datetime(2026, 1, 1, 0, 0, 0)
+        with self.session_factory() as session:
+            for row in session.scalars(select(LibraryMedia)):
+                key = v041_title_key(row.media_type, row.tmdb_id, row.title)
+                if session.scalar(select(LibraryFact).where(LibraryFact.title_key == key)) is not None:
+                    continue
+                session.add(
+                    LibraryFact(
+                        title_key=key,
+                        media_type=row.media_type,
+                        tmdb_id=row.tmdb_id,
+                        imdb_id=row.imdb_id or "",
+                        status="ok",
+                        facts_json="{}",
+                        fetched_at=now,
+                        refresh_after=datetime(2099, 1, 1, 0, 0, 0),
+                    )
+                )
+            session.commit()
+
     def add_session(self, *, source_key: str, username: str = "alice", item_id: str, **overrides) -> None:
         values = {
             "source": "playback_reporting",
@@ -202,6 +227,7 @@ def test_refresh_writes_snapshots_and_records_scoring_version(tmp_path) -> None:
     harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED, SERIES_OWNED, MOVIE_ONDEMAND]
     harness.add_session(source_key="pr:1", username="alice", item_id=MOVIE_OWNED)
     harness.add_session(source_key="pr:2", username="bob", item_id=MOVIE_ONDEMAND)
+    harness.complete_fill()
 
     scorer = fake_scorer(
         {
@@ -291,6 +317,8 @@ def test_refresh_uses_real_v041_scoring_for_recipe_and_starter_profiles(tmp_path
     harness.jf.user_items[ALICE_ID] = list(item_ids)
     harness.jf.user_items[BOB_ID] = list(item_ids)
 
+    harness.complete_fill()
+
     # Alice has 3 really watched titles, so the real RECIPE scoring branch runs.
     for index, item_id in enumerate(item_ids[:3], start=1):
         harness.add_session(
@@ -351,6 +379,7 @@ def test_stremio_part_is_skipped_when_the_catalog_is_disabled(tmp_path) -> None:
     harness = Harness(tmp_path, stremio_catalog_enabled=False)
     harness.add_library_item(MOVIE_ONDEMAND, title="Heat", tmdb_id=949, imdb_id="tt0113277", on_demand=True)
     harness.jf.user_items[ALICE_ID] = [MOVIE_ONDEMAND]
+    harness.complete_fill()
     scorer = fake_scorer({"movie": [{"title_key": "movie:949", "title": "Heat", "score": 1.0, "rank": 1}]})
     asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
     with harness.session_factory() as session:
@@ -470,6 +499,141 @@ def test_list_feedback_counts_started_titles_that_had_been_shown(tmp_path) -> No
     assert feedback["impressions"] == 2
     assert feedback["impressions_played"] == 1
     assert feedback["by_scoring_version"] == {"v041_recipe": 2}
+
+
+# ---------------------------------------------------------------------------
+# First fill gate (fix 3), settings note and startup kickoff
+
+
+def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603, imdb_id="tt0133093")
+    harness.jf.user_items[ALICE_ID] = [MOVIE_OWNED]
+    harness.add_session(source_key="pr:1", item_id=MOVIE_OWNED)
+    scorer = fake_scorer({"movie": [{"title_key": "movie:603", "title": "The Matrix", "score": 1.0, "rank": 1}]})
+
+    waiting = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer, trigger="test"))
+    assert waiting["status"] == "waiting"
+    assert "1 library title(s) still need TMDb facts" in waiting["summary"]
+    assert waiting["fill"] == {"facts_pending": 1, "details_pending": 0, "complete": False}
+    assert scorer.calls == []
+    with harness.session_factory() as session:
+        assert list(session.scalars(select(SuggestedMedia))) == []
+        assert list(session.scalars(select(TaskRun))) == []
+
+    # Item details pending also holds the lists back (session without resolved runtime).
+    harness.add_session(source_key="pr:2", item_id=MOVIE_OWNED, runtime_seconds=None)
+    harness.complete_fill()
+    waiting = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
+    assert waiting["status"] == "waiting"
+    assert "1 session(s) still need item details" in waiting["summary"]
+    assert scorer.calls == []
+
+    # Fill complete: the refresh runs.
+    with harness.session_factory() as session:
+        row = session.scalar(select(PlaybackSession).where(PlaybackSession.source_key == "pr:2"))
+        row.runtime_seconds = 7200
+        session.commit()
+    done = asyncio.run(v041_lists.refresh_v041_lists(harness.service, scorer=scorer))
+    assert done["status"] == "success"
+    assert {call["username"] for call in scorer.calls} == {"alice", "bob"}
+    snapshot = harness.service.get_v041_lists_snapshot()
+    assert snapshot["fill"] == {"facts_pending": 0, "details_pending": 0, "complete": True}
+
+
+def test_kickoff_launches_first_fill_work_only_when_sources_are_ready(tmp_path) -> None:
+    class FakeRunner:
+        def __init__(self) -> None:
+            self.launched: list[tuple[str, str]] = []
+
+        def launch_library_facts(self, *, source: str = "manual"):
+            self.launched.append(("library_facts", source))
+            return True, "queued"
+
+        def launch_viewing_record(self, *, source: str = "manual"):
+            self.launched.append(("viewing_record", source))
+            return True, "queued"
+
+    harness = Harness(tmp_path)
+    harness.add_library_item(MOVIE_OWNED, title="The Matrix", tmdb_id=603)
+    harness.add_session(source_key="pr:1", item_id=MOVIE_OWNED, runtime_seconds=None)
+
+    # TMDb not configured and items pending: only the viewing-record details pass starts.
+    runner = FakeRunner()
+    assert v041_lists.kickoff_fill_if_pending(harness.service, runner) == ["viewing_record"]
+    assert runner.launched == [("viewing_record", "upgrade")]
+
+    # With TMDb enabled both passes start; once complete nothing starts.
+    harness.service.tmdb = SimpleNamespace(enabled=True)
+    runner = FakeRunner()
+    assert v041_lists.kickoff_fill_if_pending(harness.service, runner) == ["library_facts", "viewing_record"]
+
+    harness.complete_fill()
+    with harness.session_factory() as session:
+        row = session.scalar(select(PlaybackSession).where(PlaybackSession.source_key == "pr:1"))
+        row.runtime_seconds = 7200
+        session.commit()
+    runner = FakeRunner()
+    assert v041_lists.kickoff_fill_if_pending(harness.service, runner) == []
+    assert runner.launched == []
+
+
+def test_settings_page_shows_the_first_fill_note_while_pending(tmp_path) -> None:
+    from sqlalchemy import delete
+
+    import app.main as main_module
+
+    with TestClient(main_module.app) as client:
+        page = client.get("/settings/scheduling")
+        assert page.status_code == 200
+        assert "data-v041-fill-note" not in page.text
+
+        service = main_module.app.state.vanguarr
+        item_id = "ffffffff-ffff-ffff-ffff-fffffffffff1"
+        try:
+            with service.session_scope() as session:
+                session.add(
+                    LibraryMedia(
+                        source_provider="jellyfin",
+                        media_server_id=item_id,
+                        media_type="movie",
+                        title="Fill Note Film",
+                        sort_title="fill note film",
+                        state="available",
+                        tmdb_id=999999,
+                    )
+                )
+            page = client.get("/settings/library-facts")
+            assert page.status_code == 200
+            assert "V-041 First Fill In Progress" in page.text
+            assert "library title(s) still need TMDb facts" in page.text
+            assert "Lists stay on today&#39;s scoring" in page.text or "Lists stay on today's scoring" in page.text
+        finally:
+            with service.session_scope() as session:
+                session.execute(delete(LibraryMedia).where(LibraryMedia.media_server_id == item_id))
+
+        fill = service.get_v041_fill_status()
+        page = client.get("/settings/library-facts")
+        if fill["complete"]:
+            assert "data-v041-fill-note" not in page.text
+        else:
+            assert "data-v041-fill-note" in page.text
+
+
+def test_unresolved_episodes_are_not_counted_as_started_titles(tmp_path) -> None:
+    harness = Harness(tmp_path)
+    harness.add_session(
+        source_key="pr:ep",
+        item_id="dddddddd-dddd-dddd-dddd-ddddddddddd9",
+        kind="episode",
+        title="Band of Brothers S01E06",
+        series_id="",
+        series_name="",
+        runtime_seconds=3600,
+        item_type="Episode",
+    )
+    feedback = harness.service.get_list_feedback()
+    assert feedback["started_titles"] == 0
 
 
 # ---------------------------------------------------------------------------

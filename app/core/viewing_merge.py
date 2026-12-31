@@ -96,6 +96,21 @@ class _LibraryIndex:
     def all_item_ids(self) -> list[str]:
         return sorted(self._by_item)
 
+    def episode_title_key(self, series_id: Any, series_name: Any) -> str | None:
+        """Show title key for an episode, or None when the show cannot be identified.
+
+        An episode must never stand in as its own title: without a resolvable series (library
+        row for the series id, or at least a series name) the episode is unresolved and produces
+        no event at all.
+        """
+        lookup = self._by_item.get(normalize_item_id(series_id)) if series_id else None
+        if lookup is not None:
+            return v041_title_key("tv", lookup["tmdb_id"], lookup["title"] or series_name)
+        cleaned = str(series_name or "").strip()
+        if cleaned:
+            return v041_title_key("tv", None, cleaned)
+        return None
+
 
 def _library_rows(session: Session) -> list[LibraryMedia]:
     return list(session.scalars(select(LibraryMedia)))
@@ -105,15 +120,15 @@ def _library_rows(session: Session) -> list[LibraryMedia]:
 # Section 3: merged viewing record
 
 
-def _session_event(row: PlaybackSession, library: _LibraryIndex) -> dict[str, Any]:
+def _session_event(row: PlaybackSession, library: _LibraryIndex) -> dict[str, Any] | None:
     is_episode = row.kind == "episode"
     media_type = "tv" if is_episode else "movie"
     if is_episode:
-        title_key = library.title_key(
-            "tv",
-            row.series_id,
-            row.series_name or row.title,
-        )
+        title_key = library.episode_title_key(row.series_id, row.series_name)
+        if title_key is None:
+            # Unresolved episode (no series id in the library and no series name yet): never use
+            # the episode as its own title; it is skipped and counted until item details arrive.
+            return None
         episode_key = v041_episode_key(title_key, row.item_id)
     else:
         title_key = library.title_key("movie", row.item_id, row.title)
@@ -176,7 +191,9 @@ def _history_item_event(
     if is_episode:
         series_id = normalize_item_id(item.get("SeriesId"))
         series_name = str(item.get("SeriesName") or "").strip()
-        title_key = library.title_key("tv", series_id, series_name or str(item.get("Name") or ""))
+        title_key = library.episode_title_key(series_id, series_name)
+        if title_key is None:
+            return None, None, "unresolved"
         episode_key = v041_episode_key(title_key, item_id)
     else:
         series_id = ""
@@ -252,6 +269,7 @@ async def build_merged_viewing(
     diag.setdefault("history_duplicates", 0)
     diag.setdefault("history_skipped", 0)
     diag.setdefault("history_phantom", 0)
+    diag.setdefault("unresolved_episodes", 0)
     diag.setdefault("history_errors", [])
 
     with service.session_scope() as session:
@@ -271,6 +289,9 @@ async def build_merged_viewing(
         if not person:
             continue
         event = _session_event(row, library)
+        if event is None:
+            diag["unresolved_episodes"] += 1
+            continue
         events_by_user.setdefault(person, []).append(event)
         if not row.is_invalid and row.started_at is not None:
             item_id = normalize_item_id(row.item_id)

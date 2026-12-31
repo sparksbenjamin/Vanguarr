@@ -293,6 +293,12 @@ async def lifespan(app: FastAPI):
     )
     background_runner = BackgroundEngineRunner(service)
     recovered_task_runs = service.recover_interrupted_tasks()
+    try:
+        from app.core.v041_lists import kickoff_fill_if_pending
+
+        kickoff_fill_if_pending(service, background_runner)
+    except Exception:  # noqa: BLE001 - the first-fill kickoff must never block startup
+        logging.getLogger("vanguarr").exception("V-041 first-fill kickoff failed")
     scheduler = EngineScheduler(live_settings, service, background_runner)
     health_monitor = HealthMonitor(
         media_server=media_server,
@@ -671,6 +677,7 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
     library_facts_snapshot = None
     if settings_page_def.slug == "library-facts":
         library_facts_snapshot = request.app.state.vanguarr.get_library_facts_snapshot()
+    v041_fill = request.app.state.vanguarr.get_v041_fill_status()
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
@@ -689,6 +696,7 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
             "request_status_sync_snapshot": request_status_sync_snapshot,
             "viewing_record_snapshot": viewing_record_snapshot,
             "library_facts_snapshot": library_facts_snapshot,
+            "v041_fill": v041_fill,
         },
     )
 

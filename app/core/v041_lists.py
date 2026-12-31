@@ -23,6 +23,7 @@ from app.core.models import LibraryMedia, ListImpression, PlaybackSession, Strem
 from app.core.v041_contract import v041_title_key
 from app.core.viewing_merge import (
     _LibraryIndex,
+    _jellyfin_ready,
     _library_rows,
     build_blocked_title_keys,
     build_library_access,
@@ -68,6 +69,47 @@ def _json_list(value: Any) -> list[str]:
     if not isinstance(items, list):
         return []
     return [str(item).strip() for item in items if str(item or "").strip()]
+
+
+def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
+    """Whether the V-041 first fill is complete (facts for every library title, item details).
+
+    Lists must not switch to the recipe while either side is still filling: until item details
+    arrive episodes cannot be tied to their show, and until TMDb facts arrive the recipe has
+    only genres and overviews to work with.
+    """
+    from app.core import library_facts, viewing_record
+
+    facts_pending = library_facts.count_pending_facts(service, now=now)
+    details_pending = viewing_record.count_pending_item_details(service)
+    return {
+        "facts_pending": facts_pending,
+        "details_pending": details_pending,
+        "complete": facts_pending == 0 and details_pending == 0,
+    }
+
+
+def kickoff_fill_if_pending(service: Any, runner: Any) -> list[str]:
+    """Start the first-fill background passes after an upgrade when their sources are usable."""
+    settings = _settings_of(service)
+    fill = fill_status(service)
+    launched: list[str] = []
+    tmdb_enabled = False
+    try:
+        tmdb_enabled = bool(getattr(getattr(service, "tmdb", None), "enabled", False))
+    except Exception:  # noqa: BLE001 - a broken TMDb settings object must not break startup
+        tmdb_enabled = False
+    if fill["facts_pending"] and tmdb_enabled:
+        started, _message = runner.launch_library_facts(source="upgrade")
+        if started:
+            launched.append("library_facts")
+    if fill["details_pending"] and _jellyfin_ready(settings):
+        started, _message = runner.launch_viewing_record(source="upgrade")
+        if started:
+            launched.append("viewing_record")
+    if launched:
+        logger.info("V-041 first fill kicked off: %s (fill=%s)", ", ".join(launched), fill)
+    return launched
 
 
 async def _usernames(service: Any, merged: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
@@ -124,6 +166,16 @@ async def refresh_v041_lists(
     if score is None:
         summary = "The V-041 recipe module is not available in this build; lists were not refreshed."
         return {"status": "skipped", "summary": summary}
+    fill = fill_status(service, now=now)
+    if not fill["complete"]:
+        summary = (
+            "V-041 lists wait for the first fill to finish: "
+            f"{fill['facts_pending']} library title(s) still need TMDb facts and "
+            f"{fill['details_pending']} session(s) still need item details; "
+            "today's lists stay in place until the fill is complete."
+        )
+        logger.info("V-041 list refresh deferred: %s", summary)
+        return {"status": "waiting", "summary": summary, "fill": fill}
 
     current = now or datetime.utcnow()
     with service.session_scope() as session:
@@ -427,7 +479,10 @@ def build_list_feedback(service: Any) -> dict[str, Any]:
         if not person:
             continue
         if row.kind == "episode":
-            title_key = library.title_key("tv", row.series_id, row.series_name or row.title)
+            title_key = library.episode_title_key(row.series_id, row.series_name)
+            if title_key is None:
+                # Unresolved episode: never count it as its own started title.
+                continue
         else:
             title_key = library.title_key("movie", row.item_id, row.title)
         started.add((person, title_key))
@@ -466,6 +521,7 @@ def build_snapshot(service: Any) -> dict[str, Any]:
         "scoring_version": scoring_version,
         "active": scoring_version == SCORING_VERSION,
         "recipe_available": _default_scorer() is not None,
+        "fill": fill_status(service),
         "list_feedback": build_list_feedback(service),
         "task": service.get_task_snapshot(ENGINE),
     }
@@ -476,6 +532,8 @@ __all__ = [
     "SCORING_VERSION",
     "build_list_feedback",
     "build_snapshot",
+    "fill_status",
+    "kickoff_fill_if_pending",
     "refresh_v041_lists",
     "v041_title_key",
 ]
