@@ -389,11 +389,21 @@ async def refresh_v041_lists(
         library_titles, library_by_key = _library_entry_map(service)
         facts = load_tmdb_facts(service)
         diagnostics: dict[str, Any] = {}
-        merged = await build_merged_viewing(service, now=current, diagnostics=diagnostics)
-        names, user_ids = await _usernames(service, merged)
+        requested_names: list[str] | None = None
         if usernames:
-            wanted = {str(name) for name in usernames}
-            names = [name for name in names if name in wanted] or sorted(wanted)
+            requested_names = sorted({str(name).strip() for name in usernames if str(name or "").strip()}) or None
+        # A refresh for one person reads only that person from Jellyfin (played history and
+        # library access); everyone else's local sessions still feed household signals.
+        merged = await build_merged_viewing(
+            service,
+            usernames=requested_names,
+            history_usernames=requested_names,
+            now=current,
+            diagnostics=diagnostics,
+        )
+        names, user_ids = await _usernames(service, merged)
+        if requested_names:
+            names = [name for name in names if name in set(requested_names)] or requested_names
         access = await build_library_access(service, names, diagnostics=diagnostics)
 
         per_type_limit = max(1, int(getattr(settings, "suggestions_limit", 20) or 20))

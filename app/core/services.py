@@ -2359,7 +2359,38 @@ class VanguarrService:
                         phase="profile_error",
                     )
 
-            if self.settings.suggestions_enabled:
+            if self.settings.suggestions_enabled and v041_lists.recipe_owns_lists(self):
+                # The V-041 recipe owns the list tables while it is active: ONE refresh at the
+                # end for everyone profiled in this run (the access reads inside are already
+                # batched by F2's Semaphore(3) reader), instead of one refresh per person.
+                recipe_targets = (
+                    [str(user.get("Name") or "unknown") for user in suggestion_targets]
+                    if target_username
+                    else None
+                )
+                try:
+                    emit_task_progress(
+                        "Refreshing lists with the V-041 recipe.",
+                        progress_value=completed_steps,
+                        current_label=target_username or "Refreshing lists",
+                        phase="suggestion_refresh_prepare",
+                    )
+                    await v041_lists.refresh_lists_for(
+                        self, usernames=recipe_targets, trigger="profile_architect"
+                    )
+                    suggestion_refreshes += len(suggestion_targets)
+                    completed_steps = total_steps
+                    emit_task_progress(
+                        "Refreshed lists with the V-041 recipe.",
+                        progress_value=total_steps,
+                        current_label=target_username or "Refreshing lists",
+                        phase="suggestion_refresh_complete",
+                    )
+                except Exception as exc:
+                    errors.append(f"suggestions: {exc}")
+                    logger.exception("Profile Architect follow-up V-041 recipe refresh failed")
+                    completed_steps = total_steps
+            elif self.settings.suggestions_enabled:
                 for user in suggestion_targets:
                     current_username = str(user.get("Name") or "unknown")
                     user_base_step = user_step_bases.get(current_username, 0)
