@@ -69,40 +69,96 @@ Important behavior:
 * Bare Ollama model names like `glm-4.7-flash:latest` are accepted.
 * Blank provider timeouts default to `180` seconds for Ollama and `45` seconds for hosted providers.
 
-## Scheduling And Tuning
+## Runtime Settings Reference
+
+All of these are runtime settings managed from `/settings` (a missing row is seeded from the matching environment value, or the default below).
+
+### Scheduling
 
 | Variable | Default | What it controls |
 | --- | --- | --- |
-| `SCHEDULER_ENABLED` | `true` | Enables APScheduler jobs |
-| `PROFILE_CRON` | `0 3 * * 0` | Weekly Profile Architect run |
+| `SCHEDULER_ENABLED` | `true` | Enables the built-in schedule |
+| `PROFILE_CRON` | `0 3 * * 0` | Weekly Profile Architect run (Sunday 03:00) |
 | `DECISION_CRON` | `0 4 * * *` | Daily Decision Engine run |
-| `LIBRARY_SYNC_ENABLED` | `true` | Enables Jellyfin library indexing |
+| `LIBRARY_SYNC_ENABLED` | `true` | Enables the Jellyfin library index that Suggested For You and the plugin read |
 | `LIBRARY_SYNC_CRON` | `0 */4 * * *` | Jellyfin library sync schedule |
-| `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll schedule. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
-| `SUGGESTIONS_ENABLED` | `true` | Enables per-user suggestion snapshots |
-| `SUGGESTIONS_LIMIT` | `20` | Number of ranked available titles stored per user |
-| `SUGGESTION_AI_THRESHOLD` | `0.58` | Minimum score required for a title to appear in Suggested For You, and the gate for AI re-ranking |
-| `SUGGESTION_AI_CANDIDATE_LIMIT` | `24` | Max available titles per user that can be LLM-scored for Suggested For You |
-| `SUGGESTION_RECENT_COOLDOWN_DAYS` | `14` | Days to suppress recently watched titles from Suggested For You |
-| `SUGGESTION_REPEAT_WATCH_CUTOFF` | `3` | Watch count at which a title is treated as rewatch territory instead of discovery |
-| `REQUEST_THRESHOLD` | `0.72` | Minimum hybrid confidence required to request |
-| `PROFILE_HISTORY_LIMIT` | `40` | Recently watched titles considered per user when full-history mode is off |
-| `PROFILE_USE_FULL_HISTORY` | `true` | Fetch all available playback history for profile rebuilds, decision runs and suggestions |
-| `PROFILE_HISTORY_HALF_LIFE_DAYS` | `90` | Half-life in days for the history time-decay profile variant |
-| `CANDIDATE_LIMIT` | `160` | Pre-rank candidate pool limit |
-| `TRENDING_CANDIDATE_LIMIT` | `100` | Max trending titles mixed into the pool |
-| `DECISION_SHORTLIST_LIMIT` | `15` | Diversified shortlist size before LLM review |
-| `RECOMMENDATION_SEED_LIMIT` | `6` | Watch-history seeds per user |
-| `TMDB_SEED_ENRICHMENT_LIMIT` | `6` | Max watched seeds enriched for profile signals |
-| `TMDB_CANDIDATE_ENRICHMENT_LIMIT` | `30` | Max ranked candidates enriched before final rerank |
+| `REQUEST_STATUS_SYNC_ENABLED` | `true` | Polls Seer for approvals, denials and availability on tracked requests |
+| `REQUEST_STATUS_SYNC_CRON` | `15 * * * *` | Request-status sync schedule |
+| `STREMIO_CATALOG_CRON` | `30 5 * * *` | Rebuilds the Stremio/Gelato catalog snapshots |
+| `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
+
+### Decision And Suggestion Tuning
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
 | `GLOBAL_EXCLUSIONS` | `No Horror,No Reality TV` | Global guardrails applied to every decision |
+| `REQUEST_THRESHOLD` | `0.72` | Minimum hybrid confidence required to request |
+| `DECISION_AI_WEIGHT_PERCENT` | `25` | How much the final decision leans on the LLM: 0 is all code, 100 is all AI |
+| `PROFILE_USE_FULL_HISTORY` | `true` | Fetch all available playback history for profile rebuilds, decision runs and suggestions |
+| `PROFILE_HISTORY_LIMIT` | `40` | Recently watched titles considered per user when full-history mode is off |
+| `PROFILE_HISTORY_HALF_LIFE_DAYS` | `90` | Half-life in days for the history time-decay profile variant |
+| `PROFILE_RECENT_SIGNAL_WEIGHT_PERCENT` | `75` | Weight of recent momentum against long-term history (0-200) |
+| `PROFILE_ARCHITECT_MAX_OUTPUT_TOKENS` | `384` | Output cap for profile prompts |
+| `PROFILE_ARCHITECT_TOP_TITLES_LIMIT` | `8` | Top titles kept in a profile |
+| `PROFILE_ARCHITECT_RECENT_MOMENTUM_LIMIT` | `5` | Recent momentum items kept in a profile |
+| `PROFILE_LLM_ENRICHMENT_ENABLED` | `true` | Profile-side adjacent-lane enrichment |
+| `CANDIDATE_LIMIT` | `160` | Pre-rank candidate pool limit |
+| `GENRE_CANDIDATE_LIMIT` | `30` | Candidates pulled from Seer genre discovery per lane |
+| `TRENDING_CANDIDATE_LIMIT` | `100` | Trending titles mixed into the pool |
+| `DECISION_SHORTLIST_LIMIT` | `15` | Diversified shortlist size before the final vote |
+| `RECOMMENDATION_SEED_LIMIT` | `6` | Watch-history seeds per user |
+| `TMDB_SEED_ENRICHMENT_LIMIT` | `6` | Watched seeds enriched with TMDb data |
+| `TMDB_CANDIDATE_ENRICHMENT_LIMIT` | `30` | Ranked candidates enriched with TMDb data |
+| `DECISION_PAGE_SIZE` | `100` | Decision rows shown per page in the War Room |
+| `SUGGESTIONS_ENABLED` | `true` | Enables per-user suggestion snapshots for the Jellyfin plugin |
+| `SUGGESTIONS_LIMIT` | `20` | Ranked available titles stored per user (per media type) for the plugin |
+| `SUGGESTION_AI_THRESHOLD` | `0.58` | Minimum score for a title to appear in Suggested For You, and the gate for AI re-ranking |
+| `SUGGESTION_AI_CANDIDATE_LIMIT` | `24` | Max available titles per user that can be LLM-scored for Suggested For You (per media type) |
+| `SUGGESTION_RECENT_COOLDOWN_DAYS` | `14` | Days to hide a title from Suggested For You after the user watches it |
+| `SUGGESTION_REPEAT_WATCH_CUTOFF` | `3` | Watch count at which a title counts as rewatch territory instead of discovery |
 
-Useful extra knobs from [`.env.example`](../.env.example):
+## Suggested For You
 
-* `PROFILE_LLM_ENRICHMENT_ENABLED`
-* `PROFILE_LLM_ENRICHMENT_MAX_OUTPUT_TOKENS`
-* `SCHEDULER_ENABLED=false` for manual-only runs
-* `LIBRARY_SYNC_ENABLED=true` plus a sane `LIBRARY_SYNC_CRON` to keep Jellyfin suggestions fresh
+`Suggested For You` stores a per-user snapshot that the Jellyfin plugin reads through `GET /api/jellyfin/suggestions` (Bearer `SUGGESTIONS_API_KEY`). It needs the Jellyfin library index from `Library Sync` and a profile for that user.
+
+* A title must clear `SUGGESTION_AI_THRESHOLD` to appear, and it is dropped when the user already has it, watched it within `SUGGESTION_RECENT_COOLDOWN_DAYS`, or watched it at least `SUGGESTION_REPEAT_WATCH_CUTOFF` times.
+* Movies and shows are shortlisted, AI-scored and threshold-filtered independently, each up to `SUGGESTIONS_LIMIT`, and the suggestions API and plugin carry up to that limit per type per shelf, so `Suggested Movies` and `Suggested Shows` each fill in their own right.
+
+## Stremio Catalogs (Gelato / AIOStreams)
+
+Vanguarr publishes its ranked picks as a Stremio catalog addon so AIOStreams can read them and Gelato can turn them into on-demand Jellyfin libraries. Vanguarr does not stream anything itself.
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
+| `STREMIO_CATALOG_ENABLED` | `true` | Publish the Stremio addon catalogs |
+| `STREMIO_CATALOG_HOUSEHOLD_ENABLED` | `true` | Include the blended household catalog (`vanguarr-all-movies`, `vanguarr-all-shows`) |
+| `STREMIO_CATALOG_PROFILES` | blank | Comma-separated profile names to publish as their own catalogs (`vanguarr-<slug>-movies`, `vanguarr-<slug>-shows`). Blank publishes **only** the household catalog |
+| `STREMIO_CATALOG_LIMIT` | `40` | Ranked titles stored per profile per catalog |
+| `STREMIO_CATALOG_MIN_SCORE` | `0.0` | Minimum deterministic score for a title to enter a catalog |
+| `STREMIO_CATALOG_CRON` | `30 5 * * *` | Catalog snapshot rebuild schedule |
+
+* The refresh uses the Decision Engine shortlist (seeds from watch history, Seer recommendations, trending), never creates Seer requests, and drops titles that are not out yet, titles without an IMDb id, and titles below `STREMIO_CATALOG_MIN_SCORE`.
+* Every published catalog becomes a Gelato catalog entry. Disabled Gelato entries can still claim items, so add profile names to `STREMIO_CATALOG_PROFILES` deliberately.
+* Titles are keyed by IMDb id (candidate external ids first, then TMDb `external_ids` when TMDb credentials exist, then Seer detail endpoints) because Gelato keys items on IMDb ids.
+* Endpoints: `GET /stremio/manifest.json`, `GET /stremio/catalog/{type}/{catalogId}.json` (`type` is `movie` or `series`), `GET /stremio/catalog/{type}/{catalogId}/skip=N.json`, `GET /api/stremio/catalogs`, and `POST /api/stremio/refresh` (optional `username` form field).
+
+## Heart To Seer (Per Profile)
+
+Heart to Seer turns a profile's hearts on on-demand (streamed) titles into Seer requests. It is set per profile, not in `/settings`: the `Heart to Seer` panel on the profile page sets the mode, an optional Seer user and a weekly limit.
+
+| Profile field | Default | Meaning |
+| --- | --- | --- |
+| mode | `off` | `off`, `first_season` or `all_seasons`. Movies are requested for any mode except `off` |
+| `seer_user_id` | blank | Optional Seer user the request is filed as. When blank, the request uses `SEER_REQUEST_USER_ID` if set, otherwise Seer's default requester |
+| weekly_limit | `5` | Maximum heart requests per profile per week (1-100) |
+
+* Turning the mode on records the profile's current hearts as the baseline; only hearts added afterwards count. Turning it off and on again takes a new baseline.
+* A new heart on an on-demand title waits 10 minutes (`WAIT_MINUTES`) before it is filed. Removing the heart during that wait cancels it; removing it later never cancels a request or deletes anything.
+* Nothing is requested when a local copy is already in the library, or the title is already requested or already known to Seer.
+* Only on-demand titles count: Jellyfin `LocationType` Remote (a Gelato stub such as `gelato://stub/...`) is on demand with no setting; `ON_DEMAND_LIBRARIES` adds ordinary-file libraries whose files should count too.
+* At most one submission per profile and title. Failed submissions retry up to 3 attempts with a 15-minute backoff.
+* Every submission, skip, cancellation and failure writes a War Room row with engine `Heart to Seer` and source `heart`.
+* The request carries that person's Seer user only when the profile names one (sent as Seer's `X-Api-User` header). Vanguarr does not set Radarr or Sonarr tags.
 
 ## Runtime Data Layout
 
@@ -122,9 +178,10 @@ Important operator routes:
 | Route | Purpose |
 | --- | --- |
 | `/` | Dashboard with health, manual triggers, and profile cards |
-| `/logs` | War Room decision log |
+| `/logs` | War Room decision log (searchable, with All / Requests / Suggestions views) |
 | `/settings` | Runtime settings editor |
-| `/manifest` | Profile manifest editor |
+| `/manifest` | Profile manifest editor, profile actions and Decision Dry Run |
+| `/backtesting` | Backtesting a profile from history before a cutoff date |
 | `/healthz` | Health probe |
 
 ## Deployment Notes

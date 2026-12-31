@@ -8,6 +8,22 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.2.10.0",
+        "changelog": "- Suggested Movies and Suggested Shows now request separate movie and show suggestions, so each view fills in its own right.\n- Adds the Vanguarr handover scheduled task for movies: copies every user's watch state from a Gelato streamed copy to the local copy, then removes the streamed copy. Off by default and report-only by default.\n",
+        "targetAbi": "12.3.0",
+        "sourceUrl": "https://raw.githubusercontent.com/sparksbenjamin/Vanguarr/main/jellyfin-plugin/dist/vanguarr-1.2.10.0-jf12.3.zip",
+        "checksum": "63743ee69486ea0d19eacb2f308c5412",
+        "timestamp": "2026-12-31T05:28:14Z"
+      },
+      {
+        "version": "1.2.9.0",
+        "changelog": "- Suggested Movies and Suggested Shows now request separate movie and show suggestions, so each view fills in its own right.\n- Adds the Vanguarr handover scheduled task for movies: copies every user's watch state from a Gelato streamed copy to the local copy, then removes the streamed copy. Off by default and report-only by default.\n",
+        "targetAbi": "10.11.0",
+        "sourceUrl": "https://raw.githubusercontent.com/sparksbenjamin/Vanguarr/main/jellyfin-plugin/dist/vanguarr-1.2.9.0-jf10.11.zip",
+        "checksum": "bdccfc06fdeae1290dfb0797bd9c55c2",
+        "timestamp": "2026-12-31T05:28:14Z"
+      },
+      {
         "version": "1.2.8.0",
         "changelog": "- Suggested Movies and Suggested Shows now include on-demand (Gelato) titles, not only local files.\n",
         "targetAbi": "12.3.0",

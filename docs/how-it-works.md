@@ -92,6 +92,16 @@ This avoids:
 
 For setup details, see [Jellyfin Plugin Setup](jellyfin-plugin.md).
 
+## Stremio Catalogs And Streaming
+
+Vanguarr does not stream anything. What it does is publish the same ranked picks as a Stremio catalog addon, so separate projects can make them streamable:
+
+* `GET /stremio/manifest.json` lists the catalogs: one blended household catalog (`vanguarr-all-movies`, `vanguarr-all-shows`, on by default) and one pair of catalogs per profile name listed in `Stremio Catalog Profiles` (`vanguarr-<profile>-movies`, `vanguarr-<profile>-shows`). With the setting blank, only the household catalog is published.
+* `Stremio Catalog Refresh Schedule` (daily by default) rebuilds snapshots from the Decision Engine shortlist per profile. The refresh never creates Seer requests. It drops titles that are not out yet, titles with no IMDb id (resolved from candidate external ids, then TMDb `external_ids`, then the Seer detail endpoints, because Gelato keys items on IMDb ids) and titles under `Stremio Catalog Minimum Score` (0 by default).
+* [AIOStreams](https://github.com/Viren070/AIOStreams) reads the catalog and resolves streams from the sources configured there. [Gelato](https://github.com/lostb1t/Gelato), a Jellyfin plugin, turns Stremio catalogs into on-demand Jellyfin libraries. Every published catalog becomes a Gelato catalog entry, so add profiles to `Stremio Catalog Profiles` deliberately.
+
+The settings are listed in [Configuration Reference](configuration.md#stremio-catalogs-gelato--aiostreams).
+
 ## Heart To Download, Per Profile
 
 A profile can be set to turn its hearts into downloads, but only for titles it is streaming on demand.
@@ -100,7 +110,7 @@ A profile can be set to turn its hearts into downloads, but only for titles it i
 * Turning it on records that profile's current hearts as the baseline, so only hearts added afterwards count. Turning it off and on again takes a new baseline.
 * A new heart on an on-demand (Gelato) title waits 10 minutes before it is filed with Seer. Removing the heart during that window cancels it; removing it later never cancels a request or deletes anything.
 * Nothing is requested when a real local copy is already in the library, or the title is already requested or already known to Seer.
-* Each profile can name an optional Seer user, so Seer's own approvals and quotas apply to that person, and has a weekly limit (default 5).
+* Each profile can name an optional Seer user, so Seer's own approvals and quotas apply to that person, and has a weekly limit (default 5). Without one, the request goes as `Seer Request User ID` when that is set, otherwise as Seer's default requester. Vanguarr does not set Radarr or Sonarr tags.
 * At most one submission happens per profile and title, across restarts and retries. Failed submissions retry up to three times and are shown on the profile page and in the War Room.
 * Every submission, skip, cancellation and failure writes a decision-log row with engine `Heart to Seer` and source `heart`.
 * There is no score threshold and no LLM vote: the heart is the decision. Hearts keep feeding profiles and suggestions exactly as before.

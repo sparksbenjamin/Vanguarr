@@ -3,7 +3,9 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import quote
 
-from app.api.base import BaseAPIClient, ClientConfigError, ConnectionCheck
+import httpx
+
+from app.api.base import BaseAPIClient, ClientConfigError, ConnectionCheck, ExternalServiceError
 from app.api.history_limit import trim_history_to_title_limit
 from app.core.settings import Settings
 
@@ -21,10 +23,16 @@ class JellyfinClient(BaseAPIClient):
     provider_key = "jellyfin"
     provider_label = "Jellyfin"
     library_sync_timeout_seconds = 60.0
+    history_timeout_seconds = 60.0
+    history_page_size = 200
+    history_retry_page_size = 50
+    history_page_fields = "UserData,SeriesName,SeriesId"
+    history_metadata_fields = "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,PremiereDate"
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(None)
         self.settings = settings
+        self._history_metadata_cache: dict[str, dict[str, Any]] = {}
         self._refresh_connection()
 
     def _current_settings(self) -> Settings:
@@ -96,6 +104,97 @@ class JellyfinClient(BaseAPIClient):
             if not user.get("Policy", {}).get("IsDisabled", False)
         ]
 
+    @staticmethod
+    def _is_timeout_error(exc: Exception) -> bool:
+        if isinstance(exc.__cause__, httpx.TimeoutException):
+            return True
+        message = str(exc).lower()
+        return "timeout" in message or "timed out" in message
+
+    async def _request_history_page(self, params: dict[str, Any]) -> dict[str, Any]:
+        payload = await self._request(
+            "GET",
+            "/Items",
+            params=params,
+            timeout=self.history_timeout_seconds,
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    async def _fetch_history_title_metadata(self, item_id: str) -> dict[str, Any]:
+        cached = self._history_metadata_cache.get(item_id)
+        if cached is not None:
+            return cached
+        params = {
+            "ids": item_id,
+            "fields": self.history_metadata_fields,
+        }
+        try:
+            payload = await self._request(
+                "GET",
+                "/Items",
+                params=params,
+                timeout=self.history_timeout_seconds,
+            )
+        except ExternalServiceError as exc:
+            if not self._is_timeout_error(exc):
+                raise
+            payload = await self._request(
+                "GET",
+                "/Items",
+                params=params,
+                timeout=self.history_timeout_seconds,
+            )
+        items = payload.get("Items", []) if isinstance(payload, dict) else []
+        metadata = items[0] if items and isinstance(items[0], dict) else {}
+        self._history_metadata_cache[item_id] = metadata
+        return metadata
+
+    async def _enrich_history_metadata(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        metadata_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for item in items:
+            if item.get("Type") == "Episode":
+                metadata_id = str(item.get("SeriesId") or "").strip()
+            elif item.get("Type") == "Movie":
+                metadata_id = str(item.get("Id") or "").strip()
+            else:
+                metadata_id = ""
+            if metadata_id and metadata_id not in seen_ids:
+                seen_ids.add(metadata_id)
+                metadata_ids.append(metadata_id)
+
+        for metadata_id in metadata_ids:
+            if metadata_id not in self._history_metadata_cache:
+                await self._fetch_history_title_metadata(metadata_id)
+
+        enriched: list[dict[str, Any]] = []
+        for item in items:
+            if item.get("Type") == "Episode":
+                metadata_id = str(item.get("SeriesId") or "").strip()
+            elif item.get("Type") == "Movie":
+                metadata_id = str(item.get("Id") or "").strip()
+            else:
+                metadata_id = ""
+            metadata = self._history_metadata_cache.get(metadata_id, {}) if metadata_id else {}
+            if not metadata:
+                enriched.append(item)
+                continue
+            clone = dict(item)
+            for key in (
+                "Overview",
+                "Genres",
+                "CommunityRating",
+                "ProviderIds",
+                "ProductionYear",
+                "PremiereDate",
+            ):
+                if key in metadata and metadata.get(key) not in (None, ""):
+                    clone[key] = metadata[key]
+            if item.get("Type") == "Episode" and not clone.get("SeriesName") and metadata.get("Name"):
+                clone["SeriesName"] = metadata["Name"]
+            enriched.append(clone)
+        return enriched
+
     async def get_playback_history(self, user_id: str, limit: int | None = None) -> list[dict[str, Any]]:
         settings = self._refresh_connection()
         if not settings.jellyfin_api_key:
@@ -109,9 +208,10 @@ class JellyfinClient(BaseAPIClient):
             title_limit = max(1, int(target_limit))
         target_limit = None
 
-        page_size = min(target_limit or 200, 200)
+        page_size = min(target_limit or self.history_page_size, self.history_page_size)
         start_index = 0
         items: list[dict[str, Any]] = []
+        total_record_count = 0
 
         while True:
             params: dict[str, Any] = {
@@ -124,17 +224,30 @@ class JellyfinClient(BaseAPIClient):
                 "filters": "IsPlayed",
                 "sortBy": "DatePlayed",
                 "sortOrder": "Descending",
-                "fields": (
-                    "Overview,Genres,CommunityRating,ProviderIds,ProductionYear,"
-                    "PremiereDate,SeriesName,SeriesId,Taglines,UserData,DateCreated"
-                ),
+                "fields": self.history_page_fields,
             }
-            payload = await self._request("GET", "/Items", params=params)
+            try:
+                payload = await self._request_history_page(params)
+            except ExternalServiceError as exc:
+                if not self._is_timeout_error(exc):
+                    raise
+                retry_size = min(self.history_retry_page_size, max(1, page_size // 2))
+                if retry_size >= page_size:
+                    retry_size = max(1, page_size - 1)
+                page_size = retry_size
+                params["limit"] = page_size
+                payload = await self._request_history_page(params)
+
             batch = payload.get("Items", []) if isinstance(payload, dict) else []
             items.extend(batch)
-
             total_record_count = int(payload.get("TotalRecordCount") or 0) if isinstance(payload, dict) else 0
             if not batch:
+                if total_record_count and len(items) < total_record_count:
+                    if target_limit is None or len(items) < target_limit:
+                        raise ExternalServiceError(
+                            "Jellyfin playback history ended before TotalRecordCount "
+                            f"({len(items)} of {total_record_count})."
+                        )
                 break
             if target_limit is not None and len(items) >= target_limit:
                 break
@@ -148,10 +261,12 @@ class JellyfinClient(BaseAPIClient):
                 break
 
         if title_limit is not None:
-            return trim_history_to_title_limit(items, title_limit)
-        if target_limit is not None:
-            return items[:target_limit]
-        return items
+            result_items = trim_history_to_title_limit(items, title_limit)
+        elif target_limit is not None:
+            result_items = items[:target_limit]
+        else:
+            result_items = items
+        return await self._enrich_history_metadata(result_items)
 
     async def get_resumable_items(self, user_id: str, limit: int = 150) -> list[dict[str, Any]]:
         settings = self._refresh_connection()
