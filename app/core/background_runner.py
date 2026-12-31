@@ -11,11 +11,19 @@ from app.core.services import VanguarrService
 
 logger = logging.getLogger("vanguarr.background")
 
+# A failed first Library Sync (empty library, server not reachable) is retried on a short
+# interval instead of waiting for the next cron run. The delay doubles per failure up to the
+# maximum so an unreachable server is never hammered.
+LIBRARY_SYNC_RETRY_SECONDS = 60.0
+LIBRARY_SYNC_RETRY_MAX_SECONDS = 900.0
+
 
 class BackgroundEngineRunner:
     def __init__(self, service: VanguarrService) -> None:
         self.service = service
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._library_sync_retry_handle: asyncio.TimerHandle | None = None
+        self._library_sync_retry_delay = 0.0
 
     def launch_profile_architect(
         self,
@@ -219,6 +227,9 @@ class BackgroundEngineRunner:
         return bool(task and not task.done())
 
     async def shutdown(self) -> None:
+        if self._library_sync_retry_handle is not None:
+            self._library_sync_retry_handle.cancel()
+            self._library_sync_retry_handle = None
         active_tasks = [task for task in self._tasks.values() if not task.done()]
         if not active_tasks:
             return
@@ -245,6 +256,9 @@ class BackgroundEngineRunner:
         source: str,
         job_factory: Callable[[], Awaitable[dict[str, Any]]],
     ) -> tuple[bool, str]:
+        if engine_name == "library_sync" and self._library_sync_retry_handle is not None:
+            self._library_sync_retry_handle.cancel()
+            self._library_sync_retry_handle = None
         existing_task = self._tasks.get(engine_name)
         if existing_task is not None and not existing_task.done():
             logger.info("%s launch skipped because a run is already in progress.", label)
@@ -324,6 +338,7 @@ class BackgroundEngineRunner:
         if engine_name == "viewing_record":
             self._continue_viewing_record_import(result)
         if engine_name == "library_sync":
+            self._retry_first_library_sync_if_needed(result)
             self._kick_library_facts_after_sync(result)
         if engine_name in {"v041_lists", "suggested_for_you"}:
             self._kick_list_reasons()
@@ -341,6 +356,61 @@ class BackgroundEngineRunner:
         started, _message = self.launch_list_reasons(source="refresh_chain")
         if started:
             logger.info("List refresh finished; a separate list-reasons decoration pass is queued.")
+
+    def _retry_first_library_sync_if_needed(self, result: Any) -> None:
+        """Retry a failed first Library Sync (empty library) after a backed-off short delay.
+
+        A successful sync does nothing here even when the library really is empty (0 indexed):
+        an empty library must not cause repeated syncs. A filled library also never retries.
+        """
+        if not isinstance(result, dict):
+            return
+        status_value = str(result.get("status") or "").strip().lower()
+        if status_value not in {"error", "partial"}:
+            self._library_sync_retry_delay = 0.0
+            return
+        try:
+            from app.core import v041_lists
+
+            if not v041_lists.library_sync_needed(self.service):
+                self._library_sync_retry_delay = 0.0
+                return
+        except Exception:  # noqa: BLE001 - a failed check must not break the runner
+            return
+        if self._library_sync_retry_handle is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._library_sync_retry_delay <= 0:
+            delay = float(LIBRARY_SYNC_RETRY_SECONDS)
+        else:
+            delay = min(
+                float(self._library_sync_retry_delay) * 2.0,
+                float(LIBRARY_SYNC_RETRY_MAX_SECONDS),
+            )
+        self._library_sync_retry_delay = delay
+        logger.info(
+            "First Library Sync failed while the library is empty; retrying in %.0f s.",
+            delay,
+        )
+        self._library_sync_retry_handle = loop.call_later(
+            delay, self._launch_first_library_sync_retry
+        )
+
+    def _launch_first_library_sync_retry(self) -> None:
+        self._library_sync_retry_handle = None
+        try:
+            from app.core import v041_lists
+
+            if not v041_lists.library_sync_needed(self.service):
+                return
+        except Exception:  # noqa: BLE001 - a failed check must not break the runner
+            return
+        started, _message = self.launch_library_sync(source="first_sync_retry")
+        if started:
+            logger.info("Retrying the first Library Sync after its earlier failure.")
 
     def _kick_library_facts_after_sync(self, result: Any) -> None:
         """New titles added by a library sync get their TMDb facts right away."""

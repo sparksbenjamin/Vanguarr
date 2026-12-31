@@ -95,8 +95,11 @@ scoring for requests.
   when the recipe is active), Damp Out-Of-Season Holiday Titles on (only does anything while
   Scoring Version is `v041_recipe`), List Reasons Enabled off (optional model-written
   reasons). Existing custom settings are preserved.
-* A fresh install starts on `v041_recipe` and its first fill finishes by itself; without a
-  TMDb key or watch history the recipe still builds starter lists from the library data.
+* A fresh install starts on `v041_recipe` and its first fill finishes by itself; Library Sync
+  starts automatically at startup (or as soon as Jellyfin is saved in Settings) so the empty
+  library is indexed within minutes rather than waiting for the next scheduled sync, and lists
+  wait until it has titles. Without a TMDb key or watch history the recipe still builds starter
+  lists from the library data; a failed first sync retries quietly with backoff.
 * A first viewing-record import and the first TMDb facts fill run in the background; until
   facts and item details finish, scoring falls back to library data and existing suggestion
   lists are not emptied.

@@ -605,6 +605,10 @@ def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
         "facts_pending": 1,
         "details_pending": 0,
         "import_pending": False,
+        "library_empty": False,
+        "library_titles": 1,
+        "library_sync_enabled": True,
+        "media_server_ready": True,
         "completed_at": None,
         "complete": False,
     }

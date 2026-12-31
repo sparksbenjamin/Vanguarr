@@ -272,6 +272,10 @@ def test_switch_to_recipe_refreshes_right_away_and_switch_back_rebuilds_legacy(t
             self.launched.append(("viewing_record", None, source))
             return True, "queued"
 
+        def launch_library_sync(self, *, source: str = "manual"):
+            self.launched.append(("library_sync", None, source))
+            return True, "queued"
+
     runner = FakeRunner()
     message = v041_lists.react_to_scoring_version_change(
         harness.service, runner, "baseline", "v041_recipe"

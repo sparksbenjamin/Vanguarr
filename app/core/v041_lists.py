@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.api.base import ClientConfigError, ExternalServiceError
 from app.core.library_facts import collect_library_titles, load_tmdb_facts
@@ -102,6 +102,38 @@ def _record_first_fill_at(service: Any, moment: datetime) -> str:
     return stamp
 
 
+def _library_title_count(service: Any) -> int:
+    with service.session_scope() as session:
+        return int(session.scalar(select(func.count()).select_from(LibraryMedia)) or 0)
+
+
+def library_sync_needed(service: Any) -> bool:
+    """True while the library is empty and Library Sync can and should index it now."""
+    settings = _settings_of(service)
+    if not bool(getattr(settings, "library_sync_enabled", False)):
+        return False
+    if not _jellyfin_ready(settings):
+        return False
+    return _library_title_count(service) == 0
+
+
+def kickoff_library_sync_if_empty(
+    service: Any, runner: Any, *, source: str = "startup"
+) -> list[str]:
+    """Start Library Sync when the library has no titles yet (fresh install).
+
+    Independent of TMDb. Existing installs with a filled library do nothing here; a library
+    sync that is disabled or a media server that is not configured yet also starts nothing.
+    """
+    if not library_sync_needed(service):
+        return []
+    started, _message = runner.launch_library_sync(source=source)
+    if started:
+        logger.info("Library is empty; Library Sync started (%s).", source)
+        return ["library_sync"]
+    return []
+
+
 def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """Whether the V-041 first fill has been reached, plus what is waiting right now.
 
@@ -115,7 +147,14 @@ def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
     """
     from app.core import library_facts, viewing_record
 
+    settings = _settings_of(service)
     current = now or datetime.utcnow()
+    # An empty library is never a complete first fill: lists wait for Library Sync to index
+    # titles (a brand-new install has no titles until it runs).
+    library_titles = _library_title_count(service)
+    library_empty = library_titles == 0
+    library_sync_enabled = bool(getattr(settings, "library_sync_enabled", False))
+    media_server_ready = _jellyfin_ready(settings)
     # Without TMDb there is nothing to fetch: the facts fill cannot run, so it must not hold
     # the first fill back. Scoring falls back to the library genres and overviews.
     tmdb_enabled = False
@@ -129,12 +168,22 @@ def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
     details_pending = viewing_record.count_pending_item_details(service)
     import_pending = viewing_record.import_pending(service)
     completed_at = _read_first_fill_at(service)
-    if completed_at is None and facts_pending == 0 and details_pending == 0 and not import_pending:
+    if (
+        completed_at is None
+        and not library_empty
+        and facts_pending == 0
+        and details_pending == 0
+        and not import_pending
+    ):
         completed_at = _record_first_fill_at(service, current) or None
     return {
         "facts_pending": facts_pending,
         "details_pending": details_pending,
         "import_pending": import_pending,
+        "library_empty": library_empty,
+        "library_titles": library_titles,
+        "library_sync_enabled": library_sync_enabled,
+        "media_server_ready": media_server_ready,
         "completed_at": completed_at,
         "complete": completed_at is not None,
     }
@@ -302,6 +351,8 @@ def react_to_scoring_version_change(
         return ""
     if current == SCORING_VERSION:
         kicked = kickoff_fill_if_pending(service, runner)
+        if kickoff_library_sync_if_empty(service, runner, source="settings_switch"):
+            kicked = list(kicked) + ["library_sync"]
         started, _message = runner.launch_v041_lists(source="settings_switch")
         detail = "first fill started" if kicked else "first fill already complete"
         if started:
@@ -373,12 +424,27 @@ async def refresh_v041_lists(
     fill = fill_status(service, now=now)
     if not fill["complete"]:
         waiting_reasons: list[str] = []
+        if fill.get("library_empty"):
+            if not fill.get("library_sync_enabled"):
+                waiting_reasons.append(
+                    "Library Sync is turned off, so the library has no titles yet and the lists stay empty"
+                )
+            elif not fill.get("media_server_ready"):
+                waiting_reasons.append(
+                    "the media server is not configured yet, so the library has no titles yet"
+                )
+            else:
+                waiting_reasons.append(
+                    "the library has no titles yet (Library Sync has not finished)"
+                )
         if fill["facts_pending"]:
             waiting_reasons.append(f"{fill['facts_pending']} library title(s) still need TMDb facts")
         if fill["details_pending"]:
             waiting_reasons.append(f"{fill['details_pending']} session(s) still need item details")
         if fill["import_pending"]:
             waiting_reasons.append("the Playback Reporting import is still catching up")
+        if not waiting_reasons:
+            waiting_reasons.append("the first fill has not completed")
         summary = (
             "V-041 lists wait for the first fill to finish: "
             + "; ".join(waiting_reasons)
@@ -946,6 +1012,8 @@ __all__ = [
     "build_snapshot",
     "fill_status",
     "kickoff_fill_if_pending",
+    "kickoff_library_sync_if_empty",
+    "library_sync_needed",
     "react_to_scoring_version_change",
     "recipe_owns_lists",
     "refresh_lists_for",

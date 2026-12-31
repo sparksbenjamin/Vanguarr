@@ -23,7 +23,11 @@
   <section class="surface rounded-[1.45rem] px-5 py-4" data-v041-fill-note>
     <p class="panel-kicker">V-041 First Fill In Progress</p>
     <p class="mt-2 text-sm leading-6 text-[var(--text-soft)]">
+      {% if v041_fill.library_empty %}
+      The library has no titles yet{% if not v041_fill.library_sync_enabled %} because Library Sync is turned off{% elif not v041_fill.media_server_ready %} because the media server is not configured yet{% else %} (waiting for Library Sync to finish){% endif %}.
+      {% else %}
       {{ v041_fill.facts_pending }} library title(s) still need TMDb facts and {{ v041_fill.details_pending }} session(s) still need item details.
+      {% endif %}
       Lists stay on today's scoring until the first fill is complete; the reference lists will not switch to the V-041 recipe before then.
     </p>
   </section>
