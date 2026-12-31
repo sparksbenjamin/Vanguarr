@@ -291,6 +291,28 @@ everyone else's local sessions still provide household signals. Profile Architec
 Library Sync each run one recipe refresh at the end for the people they processed, with the
 per-user access reads batched (at most 3 at a time), instead of one refresh per person.
 
+## Out-Of-Season Holiday Damping
+
+Holiday titles can rank high in January from the normal signals (household rewatches, similar
+titles). The change is judged before it ships:
+
+* **Judge variant `v041_recipe_seasonal`** - the replay evaluates the V-041 recipe with
+  out-of-season damping: a holiday title loses 1.0 score point when the replay cutoff is
+  outside November and December (UTC); inside the season it equals `RECIPE`. Run it with
+  `python -m app.judge replay-v041 --export <v041-judge-export.json> --variants v041_recipe_seasonal`
+  and compare against `RECIPE`.
+* **Product switch `seasonal_damping_enabled`** - off by default, under Settings > Tuning
+  ("Damp Out-Of-Season Holiday Titles"). When on and `SCORING_VERSION` is `v041_recipe`, the
+  recipe lists subtract the same penalty from holiday titles outside November and December
+  (at the moment the list is built). It does nothing for other scoring versions or while the
+  switch is off.
+
+The season signal is data-driven from the stored facts, never a title list:
+`app/core/seasonality.py` looks for seasonal terms (Christmas, Xmas, Santa Claus, holiday,
+holidays, New Year) in the TMDb keywords and genres stored in `tmdb_facts`, the collection
+name, the library title's genres and its title. The penalty is one documented constant
+(`OUT_OF_SEASON_PENALTY = 1.0`) subtracted from the clipped total score.
+
 The first fill gates the switch and is a one-time milestone: until every library title has its
 TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback
 Reporting import has caught up, the refresh returns `waiting`, keeps today's lists in place and

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from sqlalchemy import delete, select
@@ -379,10 +379,15 @@ async def refresh_v041_lists(
         return {"status": "waiting", "summary": summary, "fill": fill}
 
     current = now or datetime.utcnow()
+    seasonal_damping = bool(getattr(settings, "seasonal_damping_enabled", False))
     with service.session_scope() as session:
         task = service._start_task(session, ENGINE)
     task_id = task.id
-    detail: dict[str, Any] = {"trigger": trigger, "scoring_version": SCORING_VERSION}
+    detail: dict[str, Any] = {
+        "trigger": trigger,
+        "scoring_version": SCORING_VERSION,
+        "seasonal_damping": seasonal_damping,
+    }
     summary = ""
     status = "success"
     try:
@@ -435,7 +440,12 @@ async def refresh_v041_lists(
                 allowed_title_keys=access.get(name),
                 blocked_title_keys=blocked,
             )
-            result = score(recipe_input, username=name)
+            score_kwargs: dict[str, Any] = {"username": name}
+            if seasonal_damping:
+                # Only when the switch is on (default off): judge first with v041_recipe_seasonal.
+                score_kwargs["damp_out_of_season"] = True
+                score_kwargs["reference_ts"] = current.replace(tzinfo=timezone.utc).timestamp()
+            result = score(recipe_input, **score_kwargs)
             candidates = [item for item in (result.get("titles") or []) if isinstance(item, dict)]
             stored = _store_suggested_snapshot(
                 service,
@@ -802,6 +812,7 @@ def build_snapshot(service: Any) -> dict[str, Any]:
     return {
         "scoring_version": scoring_version,
         "active": scoring_version == SCORING_VERSION,
+        "seasonal_damping_enabled": bool(getattr(settings, "seasonal_damping_enabled", False)),
         "recipe_available": _default_scorer() is not None,
         "fill": fill_status(service),
         "list_feedback": build_list_feedback(service),

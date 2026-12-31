@@ -38,7 +38,9 @@ from app.core.scoring_release import (
 )
 from app.core.v041_scoring import (
     rank_recipe_default,
+    rank_recipe_seasonal_default,
     score_recipe_for_judge_context,
+    score_recipe_for_judge_context_seasonal,
 )
 from app.core.services import VanguarrService
 
@@ -398,6 +400,18 @@ for _recipe_name in ("RECIPE", "v041_recipe"):
         rank_candidates=rank_recipe_default,
         rank_with_context=score_recipe_for_judge_context,
     )
+
+VARIANTS["v041_recipe_seasonal"] = ScoringVariant(
+    name="v041_recipe_seasonal",
+    description=(
+        "V-041 RECIPE judged with out-of-season damping: holiday titles (Christmas/holiday "
+        "keywords, genres or title words from the stored facts) lose 1.0 score point outside "
+        "November and December of the replay cutoff; inside the season it equals RECIPE."
+    ),
+    build_profile=baseline_build_profile,
+    rank_candidates=rank_recipe_seasonal_default,
+    rank_with_context=score_recipe_for_judge_context_seasonal,
+)
 
 for _ablation_source in CANDIDATE_SOURCES:
     _ablation_default, _ablation_context = make_part3_ablation_ranker(_ablation_source)

@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any, Iterable, Sequence
 
+from app.core import seasonality
 from app.core.v041_contract import v041_share_sum
 from app.core.v041_phantom import is_phantom_viewing_event
 
@@ -640,7 +641,9 @@ def _starter_entries(
     candidate_keys: Sequence[str],
     signals: dict[str, list[float]],
     media_type: str,
+    season_penalties: Sequence[float] | None = None,
 ) -> list[dict[str, Any]]:
+    penalties = season_penalties if season_penalties is not None else [0.0] * index.n
     positions = [
         index.index_by_key[key]
         for key in candidate_keys
@@ -654,14 +657,18 @@ def _starter_entries(
     household_z = _zscore(household_raw)
     popularity_z = _zscore(popularity_raw)
     quality_z = _zscore(quality_raw)
+    def combined(offset: int) -> float:
+        return (
+            household_z[offset]
+            + popularity_z[offset]
+            + quality_z[offset]
+            - float(penalties[positions[offset]])
+        )
+
     order = sorted(
         range(len(positions)),
         key=lambda offset: (
-            -(
-                household_z[offset]
-                + popularity_z[offset]
-                + quality_z[offset]
-            ),
+            -combined(offset),
             -quality_raw[offset],
             -popularity_raw[offset],
             str(index.titles[positions[offset]].get("title") or "").casefold(),
@@ -672,10 +679,7 @@ def _starter_entries(
     for rank, offset in enumerate(order, start=1):
         position = positions[offset]
         title = index.titles[position]
-        score = round(
-            household_z[offset] + popularity_z[offset] + quality_z[offset],
-            9,
-        )
+        score = round(combined(offset), 9)
         reasons: list[str] = []
         if household_raw[offset] > 0:
             reasons.append("household favorite")
@@ -700,6 +704,11 @@ def _starter_entries(
                     "popularity": round(popularity_z[offset], 9),
                     "quality": round(quality_z[offset], 9),
                 },
+                **(
+                    {"seasonal_penalty": round(float(penalties[position]), 9)}
+                    if float(penalties[position]) > 0
+                    else {}
+                ),
                 "reasons": reasons,
             }
         )
@@ -828,8 +837,13 @@ def score_recipe(
     index: RecipeIndex | None = None,
     reference_ts: float | None = None,
     blocked_override: set[str] | None = None,
+    damp_out_of_season: bool = False,
 ) -> dict[str, Any]:
-    """Score candidates with the V-041 equal-weight six-group recipe."""
+    """Score candidates with the V-041 equal-weight six-group recipe.
+
+    ``damp_out_of_season`` (off by default) subtracts the seasonality penalty from holiday
+    titles outside November and December; see app/core/seasonality.py.
+    """
 
     extracted = _extract_recipe_input(input_data, username)
     index = index or RecipeIndex(
@@ -842,6 +856,11 @@ def score_recipe(
     )
     if cutoff_ts is not None and cutoff_ts <= 0:
         cutoff_ts = None
+    season_penalties = (
+        seasonality.seasonal_penalties(index.titles, index.facts, effective_reference)
+        if damp_out_of_season
+        else [0.0] * index.n
+    )
     events, titles = _user_viewing(extracted["viewing"])
     real_events = _real_events(
         events,
@@ -907,12 +926,13 @@ def score_recipe(
         starter_titles: list[dict[str, Any]] = []
         for media_type in ("movie", "tv"):
             starter_titles.extend(
-                _starter_entries(index, candidate_keys, signals, media_type)
+                _starter_entries(index, candidate_keys, signals, media_type, season_penalties)
             )
         return {
             "schema": "vanguarr.v041.recipe_result.v1",
             "username": username,
             "cutoff_at": cutoff_at,
+            "seasonal_damping": bool(damp_out_of_season),
             "thin_profile": True,
             "starter_list": True,
             "starter_limit_per_type": STARTER_LIMIT_PER_TYPE,
@@ -932,7 +952,9 @@ def score_recipe(
             continue
         indices = [index.index_by_key[key] for key in keys]
         totals, contributions = _group_score_for_indices(signals, indices)
-        ordered = sorted(range(len(keys)), key=lambda pos: (-totals[pos], keys[pos]))
+        penalties = [float(season_penalties[indices[pos]]) for pos in range(len(keys))]
+        damped_totals = seasonality.damp_scores(totals, penalties)
+        ordered = sorted(range(len(keys)), key=lambda pos: (-damped_totals[pos], keys[pos]))
         ranks = {pos: rank for rank, pos in enumerate(ordered, start=1)}
         for pos, key in enumerate(keys):
             title = index.titles[indices[pos]]
@@ -979,7 +1001,7 @@ def score_recipe(
                     "title_key": key,
                     "media_type": media_type,
                     "title": str(title.get("title") or ""),
-                    "score": round(totals[pos], 9),
+                    "score": round(damped_totals[pos], 9),
                     "rank": ranks[pos],
                     "label": "recipe",
                     "group_contributions": {
@@ -987,6 +1009,11 @@ def score_recipe(
                         for group in RECIPE_GROUPS
                     },
                     "signal_scores": raw_signals,
+                    **(
+                        {"seasonal_penalty": round(penalties[pos], 9)}
+                        if penalties[pos] > 0
+                        else {}
+                    ),
                     "reasons": reasons,
                 }
             )
@@ -1001,6 +1028,7 @@ def score_recipe(
         "schema": "vanguarr.v041.recipe_result.v1",
         "username": username,
         "cutoff_at": cutoff_at,
+        "seasonal_damping": bool(damp_out_of_season),
         "thin_profile": watched_count < 3,
         "starter_list": watched_count < 3,
         "starter_limit_per_type": STARTER_LIMIT_PER_TYPE,
@@ -1017,6 +1045,26 @@ def score_recipe_for_judge_context(
 ) -> list[tuple[dict[str, Any], float]]:
     """ScoringVariant ranker bridge for the existing period judge."""
 
+    return _score_recipe_for_judge_context(profile_summary, candidates, context, damp_out_of_season=False)
+
+
+def score_recipe_for_judge_context_seasonal(
+    profile_summary: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    context: dict[str, Any] | None,
+) -> list[tuple[dict[str, Any], float]]:
+    """Judge bridge for the v041_recipe_seasonal variant (out-of-season damping on)."""
+
+    return _score_recipe_for_judge_context(profile_summary, candidates, context, damp_out_of_season=True)
+
+
+def _score_recipe_for_judge_context(
+    profile_summary: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    context: dict[str, Any] | None,
+    *,
+    damp_out_of_season: bool,
+) -> list[tuple[dict[str, Any], float]]:
     del profile_summary
     effective_context = context or {}
     username = str(effective_context.get("username") or "unknown")
@@ -1143,6 +1191,7 @@ def score_recipe_for_judge_context(
         username=username,
         candidate_title_keys=[str(title["title_key"]) for title in library_titles],
         cutoff_at=effective_context.get("cutoff"),
+        damp_out_of_season=damp_out_of_season,
     )
     scores_by_key = {item["title_key"]: item for item in result["titles"]}
     ranked: list[tuple[dict[str, Any], float]] = []
@@ -1176,14 +1225,23 @@ def rank_recipe_default(
     return score_recipe_for_judge_context(profile_summary, candidates, {})
 
 
+def rank_recipe_seasonal_default(
+    profile_summary: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], float]]:
+    return score_recipe_for_judge_context_seasonal(profile_summary, candidates, {})
+
+
 __all__ = [
     "GROUP_SIGNALS",
     "RECIPE_GROUPS",
     "RecipeIndex",
     "parse_iso_timestamp",
     "rank_recipe_default",
+    "rank_recipe_seasonal_default",
     "score_recipe",
     "score_recipe_for_judge_context",
+    "score_recipe_for_judge_context_seasonal",
     "slug_title",
     "title_key_for",
 ]

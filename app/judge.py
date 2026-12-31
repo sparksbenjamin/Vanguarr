@@ -753,7 +753,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "step2_history_decay, step2_halflife_30, step2_halflife_180, step3_separate_tastes, "
             "step4_distinctiveness, combo_1_2, combo_1_2_halflife_30, combo_1_2_halflife_180, "
             "combo_1_3, combo_1_2_3, v040_part3_candidates, v040_part4_ranking, "
-            "v040_movies_part3, RECIPE, v041_recipe and the six v040_ablate_<source> variants."
+            "v040_movies_part3, RECIPE, v041_recipe, v041_recipe_seasonal and the six v040_ablate_<source> variants."
         ),
     )
     evaluate_parser.add_argument(
@@ -795,7 +795,7 @@ def _build_parser() -> argparse.ArgumentParser:
     replay_parser.add_argument(
         "--variants",
         default="RECIPE",
-        help="Comma-separated replay variants to request (RECIPE / v041_recipe; today and chance are always reported).",
+        help="Comma-separated replay variants to request (RECIPE / v041_recipe / v041_recipe_seasonal; today and chance are always reported).",
     )
     replay_parser.add_argument(
         "--bootstrap-samples",

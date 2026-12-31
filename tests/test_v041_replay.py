@@ -370,6 +370,67 @@ def test_replay_default_report_is_privacy_safe_and_deterministic() -> None:
     assert "movie:4" not in rendered
 
 
+def test_replay_offers_the_seasonal_variant_with_dated_damping() -> None:
+    export = _export()
+    # The January target movie:4 is a holiday title (christmas keyword in its stored facts):
+    # out of season at its 5 January cutoff, so the seasonal variant damps it.
+    export["tmdb_facts"]["movie:4"]["keywords"] = ["heist", "crew", "christmas"]
+
+    base = evaluate_v041_replay(
+        export, variants=("RECIPE",), bootstrap_samples=20, include_targets=True
+    )
+    seasonal = evaluate_v041_replay(
+        export, variants=("v041_recipe_seasonal",), bootstrap_samples=20, include_targets=True
+    )
+    assert "v041_recipe_seasonal" in seasonal["together"]["variants"]
+    assert "v041_recipe_seasonal" not in base["together"]["variants"]
+    assert "v041_recipe_seasonal" in seasonal["variants_requested"]
+    assert (
+        seasonal["together"]["variants"]["v041_recipe_seasonal"]["targets"]
+        == seasonal["together"]["variants"]["RECIPE"]["targets"]
+    )
+    base_rows = {
+        (row["username"], row["title_key"]): row for row in base["targets"]
+    }
+    seasonal_rows = {
+        (row["username"], row["title_key"]): row for row in seasonal["targets"]
+    }
+    assert set(base_rows) == set(seasonal_rows)
+    assert all("place_v041_recipe_seasonal" in row for row in seasonal["targets"])
+    # The damped holiday target ranks strictly lower than it does for plain RECIPE.
+    holiday_target = seasonal_rows[("alex", "movie:4")]
+    assert holiday_target["place_v041_recipe_seasonal"] > holiday_target["place_RECIPE"]
+    # Non-seasonal targets keep their place in January, and nothing breaks the ranking.
+    assert seasonal_rows[("alex", "tv:11")]["place_v041_recipe_seasonal"] == seasonal_rows[("alex", "tv:11")]["place_RECIPE"]
+    for row in seasonal["targets"]:
+        assert row["place_v041_recipe_seasonal"] >= 0
+
+    # In December the same rule sees the holiday title in season and changes nothing: the
+    # December target tv:10 (cutoff 4 December) marked seasonal keeps its RECIPE place.
+    december_export = _export()
+    december_export["tmdb_facts"]["tv:10"]["keywords"] = ["crime", "crew", "christmas"]
+    december_rows = {
+        (row["username"], row["title_key"]): row
+        for row in evaluate_v041_replay(
+            december_export,
+            variants=("v041_recipe_seasonal",),
+            bootstrap_samples=20,
+            include_targets=True,
+        )["targets"]
+    }
+    december_target = december_rows[("alex", "tv:10")]
+    assert december_target["place_v041_recipe_seasonal"] == december_target["place_RECIPE"]
+
+    with pytest.raises(ValueError):
+        evaluate_v041_replay(export, variants=("v041_recipe_unknown",))
+
+    parser = _build_parser()
+    parsed = parser.parse_args(
+        ["replay-v041", "--export", "export.json", "--variants", "v041_recipe_seasonal"]
+    )
+    assert parsed.variants == "v041_recipe_seasonal"
+
+
 def test_replay_cli_parser_accepts_v041_replay_command() -> None:
     parser = _build_parser()
     parsed = parser.parse_args(

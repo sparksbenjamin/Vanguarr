@@ -8,6 +8,7 @@ import random
 import statistics
 from typing import Any, Sequence
 
+from app.core import seasonality
 from app.core.v041_scoring import (
     RecipeIndex,
     _group_score_for_indices,
@@ -388,8 +389,9 @@ def evaluate_v041_replay(
         if str(name).strip().lower() not in {"", "chance", "today"}
     ]
     for name in requested_variants:
-        if name not in {"RECIPE", "v041_recipe", "v041"}:
+        if name not in {"RECIPE", "v041_recipe", "v041", "v041_recipe_seasonal"}:
             raise ValueError(f"Unknown V-041 replay variant: {name}")
+    seasonal_variants = [name for name in requested_variants if name == "v041_recipe_seasonal"]
     tmdb_facts = export.get("tmdb_facts") if isinstance(export.get("tmdb_facts"), dict) else {}
     index = RecipeIndex(library_titles, tmdb_facts)
     library_by_key = {
@@ -524,7 +526,14 @@ def evaluate_v041_replay(
                     library_by_key=library_by_key,
                     candidates=candidate_dicts,
                 )
-                cache = {"signals": signals, "baseline_scores": baseline_scores}
+                season_penalties = seasonality.seasonal_penalties(
+                    index.titles, index.facts, cutoff
+                )
+                cache = {
+                    "signals": signals,
+                    "baseline_scores": baseline_scores,
+                    "season_penalties": season_penalties,
+                }
                 day_cache[day] = cache
             signals = cache["signals"]
             recipe_scores, _contributions = _group_score_for_indices(
@@ -532,6 +541,11 @@ def evaluate_v041_replay(
                 candidate_indices,
             )
             place_recipe = _place(recipe_scores, target_position)
+            seasonal_scores = seasonality.damp_scores(
+                recipe_scores,
+                [cache["season_penalties"][position] for position in candidate_indices],
+            )
+            place_seasonal = _place(seasonal_scores, target_position)
             baseline_scores = cache["baseline_scores"]
             baseline_vector = [
                 float(baseline_scores.get(key, 0.0)) for key in candidate_keys
@@ -547,6 +561,8 @@ def evaluate_v041_replay(
                 "re_added_later": bool(target_added <= 0 or target_added > cutoff),
                 "target_added_after_cutoff": bool(target_added > cutoff),
             }
+            for variant_name in seasonal_variants:
+                row[f"place_{variant_name}"] = place_seasonal
             if include_targets:
                 row["title_key"] = title_key
             evaluation_rows.append(row)
@@ -596,22 +612,29 @@ def evaluate_v041_replay(
 
     def summary_for(rows: list[dict[str, Any]], kind: str) -> dict[str, Any]:
         skipped_values = per_kind_skipped[kind]
+        variants_summary: dict[str, Any] = {
+            "today": _aggregate_entries(
+                rows,
+                variant_name="today",
+                bootstrap_samples=bootstrap_samples,
+            ),
+            "RECIPE": _aggregate_entries(
+                rows,
+                variant_name="RECIPE",
+                bootstrap_samples=bootstrap_samples,
+            ),
+        }
+        for variant_name in seasonal_variants:
+            variants_summary[variant_name] = _aggregate_entries(
+                rows,
+                variant_name=variant_name,
+                bootstrap_samples=bootstrap_samples,
+            )
         return {
             "targets": len(rows),
             "re_added_later": int(sum(1 for row in rows if row["re_added_later"])),
             "chance": _chance_summary(rows),
-            "variants": {
-                "today": _aggregate_entries(
-                    rows,
-                    variant_name="today",
-                    bootstrap_samples=bootstrap_samples,
-                ),
-                "RECIPE": _aggregate_entries(
-                    rows,
-                    variant_name="RECIPE",
-                    bootstrap_samples=bootstrap_samples,
-                ),
-            },
+            "variants": variants_summary,
             "skipped": {
                 "thin_profile": int(skipped_values.get("thin_profile", 0)),
                 "target_not_in_library": int(skipped_values.get("target_not_in_library", 0)),
