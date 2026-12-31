@@ -55,6 +55,42 @@
                         <div class="fieldDescription">Display name for the native Jellyfin show recommendations view. Restart Jellyfin after changing this value.</div>
                     </div>
 
+                    <div class="sectionTitleContainer flex align-items-center">
+                        <h2 class="sectionTitle">Quiet handover</h2>
+                    </div>
+
+                    <div class="fieldDescription">
+                        When a title exists both as a Gelato (streamed) item and as a local file, the handover copies every user's watch state (played flag, play count, resume position, last played date, heart, rating, audio and subtitle choice where it still fits) onto the local item, reads it back, points playlists and collections at the local item, and then removes the streamed item. It waits for a settling time after the local file appears, never touches a title that is being played, and writes a snapshot to the handover journal before changing anything. Shows are only reported: Gelato's "Add missing seasons and episodes to your own series" option stays off, so no streamed show or episode is ever removed or written.
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label>
+                            <input is="emby-checkbox" type="checkbox" id="HandoverEnabled" name="HandoverEnabled" />
+                            <span>Enable the handover task</span>
+                        </label>
+                        <div class="fieldDescription">Off by default. While this is off the handover task does nothing at all: it reads nothing and changes nothing.</div>
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label>
+                            <input is="emby-checkbox" type="checkbox" id="HandoverReportOnly" name="HandoverReportOnly" />
+                            <span>Report only (change nothing)</span>
+                        </label>
+                        <div class="fieldDescription">On by default. While this is on the task only writes the handover report (handover-report.json in the Vanguarr data folder and the Jellyfin log) and changes no state and removes no items. Switch it off only after reading a report on the live server.</div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HandoverSettlingMinutes">Settling time (minutes)</label>
+                        <input id="HandoverSettlingMinutes" name="HandoverSettlingMinutes" type="number" min="1" is="emby-input" />
+                        <div class="fieldDescription">How long the local item and its file must have been quiet before a handover touches it. Default 30 minutes.</div>
+                    </div>
+
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="HandoverIntervalMinutes">Handover interval (minutes)</label>
+                        <input id="HandoverIntervalMinutes" name="HandoverIntervalMinutes" type="number" min="1" is="emby-input" />
+                        <div class="fieldDescription">Default schedule for the "Vanguarr handover" task when Jellyfin first registers it (15 minutes). After that, Jellyfin's task schedule page controls when it runs.</div>
+                    </div>
+
                     <div>
                         <button is="emby-button" type="submit" class="raised button-submit block emby-button">
                             <span>Save</span>
@@ -79,6 +115,10 @@
                         document.querySelector('#SuggestionLimit').value = config.SuggestionLimit || 20;
                         document.querySelector('#SuggestedMoviesName').value = config.SuggestedMoviesName || 'Suggested Movies';
                         document.querySelector('#SuggestedShowsName').value = config.SuggestedShowsName || 'Suggested Shows';
+                        document.querySelector('#HandoverEnabled').checked = config.HandoverEnabled === true;
+                        document.querySelector('#HandoverReportOnly').checked = config.HandoverReportOnly !== false;
+                        document.querySelector('#HandoverSettlingMinutes').value = config.HandoverSettlingMinutes || 30;
+                        document.querySelector('#HandoverIntervalMinutes').value = config.HandoverIntervalMinutes || 15;
                         Dashboard.hideLoadingMsg();
                     });
                 });
@@ -93,6 +133,10 @@
                         config.SuggestionLimit = parseInt(document.querySelector('#SuggestionLimit').value || '20', 10);
                         config.SuggestedMoviesName = document.querySelector('#SuggestedMoviesName').value.trim() || 'Suggested Movies';
                         config.SuggestedShowsName = document.querySelector('#SuggestedShowsName').value.trim() || 'Suggested Shows';
+                        config.HandoverEnabled = document.querySelector('#HandoverEnabled').checked === true;
+                        config.HandoverReportOnly = document.querySelector('#HandoverReportOnly').checked === true;
+                        config.HandoverSettlingMinutes = parseInt(document.querySelector('#HandoverSettlingMinutes').value || '30', 10);
+                        config.HandoverIntervalMinutes = parseInt(document.querySelector('#HandoverIntervalMinutes').value || '15', 10);
                         ApiClient.updatePluginConfiguration(VanguarrConfig.pluginUniqueId, config).then(function (result) {
                             Dashboard.processPluginConfigurationUpdateResult(result);
                         });

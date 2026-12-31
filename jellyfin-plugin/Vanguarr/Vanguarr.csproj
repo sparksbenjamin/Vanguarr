@@ -17,11 +17,13 @@
 
   <!-- Jellyfin 12.3 servers run on .NET 10 and load the 12.3.0 packages.
        A 12.3 server accepts every manifest entry whose targetAbi is not above it and installs the
-       highest version, so this build has to carry a higher version than the 10.11 build. -->
+       highest version, so this build has to carry a higher version than the 10.11 build.
+       JELLYFIN_12_3 marks API that only the 12.3 line has (linked-children rerouting). -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <Version>1.2.8.0</Version>
     <AssemblyVersion>1.2.8.0</AssemblyVersion>
     <FileVersion>1.2.8.0</FileVersion>
+    <DefineConstants>$(DefineConstants);JELLYFIN_12_3</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net9.0'">
