@@ -719,6 +719,9 @@ class JellyfinClient(BaseAPIClient):
                     "recursive": "true",
                     "includeItemTypes": "Movie,Series",
                     "collapseBoxSetItems": "false",
+                    # Access is mapped by item id: skip images and per-user watch data.
+                    "enableImages": "false",
+                    "enableUserData": "false",
                 },
                 timeout=30.0,
             )
