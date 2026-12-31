@@ -30,11 +30,12 @@ python -m app.judge evaluate --export household-export.json --variants baseline
 ```
 
 Optional flags: `--cutoffs 14,30,90` (period boundaries in days), `--output report.json`,
-`--metadata metadata.json` (optional local TMDb metadata) and `--movielens similarity.json`
-(optional local MovieLens similarity mapping). Without `--output` the JSON report goes to
-stdout. The same input always produces the same numbers. The exporter requests `DateCreated`
-for library items and playback history. Optional source files are never bundled in the repo or
-image and may be omitted: every variant works without them.
+`--metadata metadata.json` (optional local TMDb metadata), `--movielens similarity.json`
+(optional local MovieLens similarity mapping) and `--viewing-record viewing-record.json`
+(optional local output of V-040 part 1's `build_viewing_record`). Without `--output` the JSON
+report goes to stdout. The same input always produces the same numbers. The exporter requests
+`DateCreated` for library items and playback history. Optional source files are never bundled
+in the repo or image and may be omitted: every variant works without them.
 
 ## Holdout method
 
@@ -157,5 +158,19 @@ falls back).
 
 Every pick still records its raw sources, `v040_source_weights` (the fitted weights used),
 `score_breakdown` (weight x z-score per source) and `v040_fit` (`samples`, `periods`,
-`target_mode`, `ridge_strength`, `shrinkage_target`) so the ranking is explainable. Optional
-MovieLens/TMDb files and household peers are used when supplied and never bundled.
+`target_mode`, `fit_used`, `ridge_strength`, `shrinkage_target`) so the ranking is explainable.
+Optional MovieLens/TMDb files and household peers are used when supplied and never bundled.
+
+## Viewing-record liking and enjoyment (V-040 part 1 bridge)
+
+`app/core/v040_liking.py` consumes the local output shape of part 1's
+`build_viewing_record` without importing or bundling it. Per title it derives one graded
+`liking_score` (finished high, paused moderate, clear drops mildly negative, rewatch bonus,
+unknown stays unknown) and a share-watched expected-enjoyment target (`share_finished`, or
+1.0/0.5 for finished/paused when no share exists). `viewing_record_lookup` maps
+`media_type:title` keys for a user and respects a cutoff using the viewing record's own
+`last_watched`/`first_watched` dates. The judge accepts an optional local viewing-record JSON
+(`--viewing-record`) or an `export["viewing_record"]` object and passes its per-user lookup
+into `v040_part4_ranking`'s target (`target_mode: enjoyment`) and context; explicit export
+`enjoyment`/`viewing_record` fields still win. No viewing-record data is committed or
+bundled, and lanes only use synthetic viewing records in tests.

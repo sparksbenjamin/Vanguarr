@@ -18,6 +18,7 @@ from app.api.jellyfin import JellyfinClient
 from app.core.scoring import ScoringVariant, get_variant, parse_timestamp
 from app.core.services import VanguarrService
 from app.core.settings import Settings
+from app.core.v040_liking import viewing_record_lookup
 
 
 EXPORT_SCHEMA = "vanguarr.judge.export.v1"
@@ -372,6 +373,7 @@ def _evaluate_user_period(
     users: list[dict[str, Any]] | None = None,
     metadata: dict[str, Any] | None = None,
     movielens: Any = None,
+    viewing_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     holdout = _user_holdout(history, cutoff_days, previous_days)
     cutoff = holdout["cutoff"]
@@ -417,7 +419,13 @@ def _evaluate_user_period(
             "movielens": movielens,
             "library_candidates": available_candidates,
             "enjoyment": user_record.get("enjoyment"),
-            "viewing_record": user_record.get("viewing_record"),
+            "viewing_record": user_record.get("viewing_record")
+            or viewing_record_lookup(
+                viewing_record,
+                username=username,
+                cutoff_ts=cutoff,
+            )
+            or None,
         }
         scored = variant.rank_with_context(profile, eligible, context)
     else:
@@ -566,11 +574,14 @@ def evaluate_export(
     cutoff_days: tuple[int, ...] = DEFAULT_CUTOFF_DAYS,
     metadata: dict[str, Any] | None = None,
     movielens: Any = None,
+    viewing_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(export, dict):
         raise ValueError("Export must be a JSON object.")
     requested = variant_names or ["baseline"]
     variants = [get_variant(name) for name in requested]
+    if viewing_record is None and isinstance(export.get("viewing_record"), dict):
+        viewing_record = export.get("viewing_record")
     users_raw = export.get("users")
     if not isinstance(users_raw, list):
         raise ValueError("Export is missing the users list.")
@@ -619,6 +630,7 @@ def evaluate_export(
                     users=users_sorted,
                     metadata=metadata,
                     movielens=movielens,
+                    viewing_record=viewing_record,
                 )
             user_results[username] = period_results
         summary = _aggregate_variant(user_results, periods)
@@ -651,6 +663,7 @@ def evaluate_export_file(
     cutoff_days: tuple[int, ...] = DEFAULT_CUTOFF_DAYS,
     metadata: dict[str, Any] | None = None,
     movielens: Any = None,
+    viewing_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         export = json.load(handle)
@@ -660,6 +673,7 @@ def evaluate_export_file(
         cutoff_days=cutoff_days,
         metadata=metadata,
         movielens=movielens,
+        viewing_record=viewing_record,
     )
 
 
@@ -751,6 +765,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional local MovieLens similarity JSON mapping liked TMDb ids to candidate similarities.",
     )
     evaluate_parser.add_argument(
+        "--viewing-record",
+        type=Path,
+        default=None,
+        help=(
+            "Optional local viewing-record JSON (part 1 build_viewing_record output shape) "
+            "used for liking/enjoyment targets and show start dates."
+        ),
+    )
+    evaluate_parser.add_argument(
         "--cutoffs",
         default=",".join(str(days) for days in DEFAULT_CUTOFF_DAYS),
         help="Comma-separated period boundaries in days (default 14,30,90 giving non-overlapping 0-14d, 14-30d, 30-90d periods).",
@@ -809,12 +832,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.movielens:
             with args.movielens.open("r", encoding="utf-8") as handle:
                 movielens = json.load(handle)
+        viewing_record = None
+        if args.viewing_record:
+            with args.viewing_record.open("r", encoding="utf-8") as handle:
+                viewing_record = json.load(handle)
         report = evaluate_export_file(
             args.export,
             variant_names=[name.strip() for name in str(args.variants).split(",") if name.strip()],
             cutoff_days=_parse_cutoffs(args.cutoffs),
             metadata=metadata,
             movielens=movielens,
+            viewing_record=viewing_record,
         )
     except Exception as exc:
         print(f"Evaluation failed: {exc}", file=sys.stderr)
