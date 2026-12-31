@@ -135,6 +135,30 @@ are excluded, and thin profiles carry the `starter_list` flag. `SCORING_VERSION=
 is available as an opt-in value with `baseline` still the default; Decision Engine keeps
 today's scoring.
 
+## V-041 day-by-day replay
+
+`python -m app.judge replay-v041 --export v041-judge-export.json --variants RECIPE
+[--bootstrap-samples 4000] [--output report.json]` runs the day-by-day replay over a local
+V-041 export (`.fleet/briefs/V-041-interface.md` section 6; offline, no network, no model
+calls). It mirrors the V-041 prototype semantics:
+
+* Targets are per-user titles that were really watched (`first_real_start`): a movie target
+  liked when its best finish share >= 0.5, a show target liked when at least 2 distinct
+  finished episodes have finish share >= 0.5; targets are visited in first-real-start order.
+* Each target profile uses only merged viewing events before `first_real_start - 12 hours`;
+  targets with fewer than 3 seen titles are skipped and counted under `skipped`.
+* Same-kind library candidates require a parseable `library_added_at <= cutoff`, respect
+  `allowed_title_keys`/`blocked_title_keys`, exclude seen titles, and the target itself is
+  forced into its candidate list (counted in `re_added_later` when its added date is after
+  cutoff). Titles without `library_added_at` are excluded and reported in
+  `library_missing_added_date` / warnings.
+* Movies and shows are ranked apart; `top20` is per kind and `together.top20` is the sum of
+  movie and show hits (the 45-of-200 headline). The report includes `chance`, `today` (the
+  frozen baseline rebuilt from pre-cutoff events) and `RECIPE` rows, top10/top20/top50,
+  median place/candidates, per-person counts, person-week bootstrapped 95% range for the
+  top20 gain (`gain_vs_today_top20_ci95`), and an optional `include_targets` debug path for
+  tests only. By default no watched titles are emitted in the report; small samples warn.
+
 ## V-040 candidate sources (part 3)
 
 `v040_part3_candidates` gathers picks from six sources and records `v040_source_scores`,

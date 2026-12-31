@@ -19,6 +19,7 @@ from app.core.scoring import ScoringVariant, get_variant, parse_timestamp
 from app.core.services import VanguarrService
 from app.core.settings import Settings
 from app.core.v040_liking import viewing_record_lookup
+from app.core.v041_replay import evaluate_v041_replay_file
 
 
 EXPORT_SCHEMA = "vanguarr.judge.export.v1"
@@ -749,7 +750,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "Comma-separated variant names. Known variants: baseline, step1_genre_vocab, "
             "step2_history_decay, step2_halflife_30, step2_halflife_180, step3_separate_tastes, "
             "step4_distinctiveness, combo_1_2, combo_1_2_halflife_30, combo_1_2_halflife_180, "
-            "combo_1_3, combo_1_2_3, v040_part3_candidates, v040_part4_ranking."
+            "combo_1_3, combo_1_2_3, v040_part3_candidates, v040_part4_ranking, "
+            "v040_movies_part3, RECIPE, v041_recipe and the six v040_ablate_<source> variants."
         ),
     )
     evaluate_parser.add_argument(
@@ -779,6 +781,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Comma-separated period boundaries in days (default 14,30,90 giving non-overlapping 0-14d, 14-30d, 30-90d periods).",
     )
     evaluate_parser.add_argument("--output", type=Path, default=None, help="Optional report path; default stdout.")
+
+    replay_parser = subparsers.add_parser(
+        "replay-v041",
+        help=(
+            "V-041 day-by-day replay over a local v041.judge_export export "
+            "(12h pre-start profiles, movies and shows ranked apart). Offline; no model calls."
+        ),
+    )
+    replay_parser.add_argument("--export", required=True, type=Path, help="Local V-041 judge export JSON.")
+    replay_parser.add_argument(
+        "--variants",
+        default="RECIPE",
+        help="Comma-separated replay variants to request (RECIPE / v041_recipe; today and chance are always reported).",
+    )
+    replay_parser.add_argument(
+        "--bootstrap-samples",
+        type=int,
+        default=4000,
+        help="Bootstrap resamples by person-week for gain 95%% range (default 4000).",
+    )
+    replay_parser.add_argument("--output", type=Path, default=None, help="Optional report path; default stdout.")
     return parser
 
 
@@ -821,6 +844,29 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(export['users'])} users, {len(export['library'])} library items. "
             "This file holds household viewing data: keep it on this machine and never commit it."
         )
+        return 0
+
+    if args.command == "replay-v041":
+        try:
+            report = evaluate_v041_replay_file(
+                args.export,
+                variants=[
+                    name.strip()
+                    for name in str(args.variants).split(",")
+                    if name.strip()
+                ],
+                bootstrap_samples=max(0, int(args.bootstrap_samples)),
+            )
+        except Exception as exc:
+            print(f"V-041 replay failed: {exc}", file=sys.stderr)
+            return 1
+        rendered = json.dumps(report, ensure_ascii=True, indent=2, sort_keys=True)
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered + "\n", encoding="utf-8")
+            print(f"Report written to {args.output}")
+        else:
+            print(rendered)
         return 0
 
     try:
