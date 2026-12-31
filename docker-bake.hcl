@@ -12,7 +12,6 @@ target "image" {
   inherits = ["docker-metadata-action"]
   context = "."
   dockerfile = "Dockerfile"
-  tags = ["${REGISTRY_IMAGE}:latest"]
   platforms = [
     "linux/amd64",
     "linux/arm64",

@@ -11,6 +11,7 @@ All notable changes to Vanguarr are tracked here.
 ### Fixes
 
 * Fixed Library Sync indexing only a handful of movies when Jellyfin's default box set collapsing answered `/Items` queries with `BoxSet` rows instead of the real titles. The Jellyfin library, playback history, resumable and favourite queries now ask for uncollapsed items, so playable movies and series hidden inside box sets are indexed and available to profiles, suggestions and the candidate filters.
+* Fixed Docker image publishing so pushes to `main` tag the image with `latest`, `main` and `sha-<commit>`, and `v*` tag pushes publish the version tag and `sha-<commit>` instead of only publishing `latest`.
 
 ## [0.2.2] - 2026-04-14
 
