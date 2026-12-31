@@ -8,12 +8,13 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
-from sqlalchemy import delete, desc, func, or_, select, update
+from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api import stremio as stremio_catalog
@@ -43,6 +44,14 @@ from app.core.settings import Settings
 
 
 logger = logging.getLogger("vanguarr.service")
+
+# Task-scoped read context for an all-user Decision Engine run. Kept in a ContextVar
+# so per-user preparation can reuse one preloaded snapshot without changing its
+# call signature (other concurrent runs and test doubles see the default None).
+_decision_run_context: ContextVar[dict[str, Any] | None] = ContextVar(
+    "vanguarr_decision_run_context",
+    default=None,
+)
 
 
 def normalize_jellyfin_user_id(value: str | None) -> str | None:
@@ -538,6 +547,10 @@ class VanguarrService:
             .order_by(desc(DecisionLog.created_at))
             .limit(1)
         )
+        return self._decision_log_payload(log)
+
+    @staticmethod
+    def _decision_log_payload(log: DecisionLog | None) -> dict[str, Any]:
         if log is None:
             return {}
         try:
@@ -545,6 +558,132 @@ class VanguarrService:
         except json.JSONDecodeError:
             return {}
         return payload if isinstance(payload, dict) else {}
+
+    @staticmethod
+    def _newest_decision_logs_by_column(
+        session: Session,
+        column: Any,
+        values: set[Any],
+    ) -> dict[Any, DecisionLog]:
+        if not values:
+            return {}
+        ranked = (
+            select(
+                DecisionLog.id.label("decision_log_id"),
+                func.row_number()
+                .over(
+                    partition_by=column,
+                    order_by=(desc(DecisionLog.created_at), desc(DecisionLog.id)),
+                )
+                .label("row_rank"),
+            )
+            .where(column.in_(values))
+            .subquery()
+        )
+        logs = session.scalars(
+            select(DecisionLog)
+            .join(ranked, DecisionLog.id == ranked.c.decision_log_id)
+            .where(ranked.c.row_rank == 1)
+        )
+        return {getattr(log, column.key): log for log in logs}
+
+    def _requested_media_payloads(
+        self,
+        session: Session,
+        rows: list[RequestedMedia],
+    ) -> dict[int, dict[str, Any]]:
+        """Resolve the newest matching DecisionLog payload per request row in a bounded number of queries.
+
+        Mirrors `_requested_media_payload` exactly, including its OR predicate for rows
+        with a Seer request id and its AND predicate otherwise.
+        """
+        payloads: dict[int, dict[str, Any]] = {int(row.id): {} for row in rows}
+        if not rows:
+            return payloads
+
+        linked_rows = [row for row in rows if row.seer_request_id is not None]
+        unlinked_rows = [row for row in rows if row.seer_request_id is None]
+
+        if linked_rows:
+            newest_requested = session.scalar(
+                select(DecisionLog)
+                .where(DecisionLog.requested.is_(True))
+                .order_by(desc(DecisionLog.created_at), desc(DecisionLog.id))
+                .limit(1)
+            )
+            newest_by_request_id = self._newest_decision_logs_by_column(
+                session,
+                DecisionLog.request_id,
+                {row.seer_request_id for row in linked_rows},
+            )
+            newest_by_username = self._newest_decision_logs_by_column(
+                session,
+                DecisionLog.username,
+                {row.username for row in linked_rows},
+            )
+            newest_by_media_type = self._newest_decision_logs_by_column(
+                session,
+                DecisionLog.media_type,
+                {row.media_type for row in linked_rows},
+            )
+            newest_by_media_id = self._newest_decision_logs_by_column(
+                session,
+                DecisionLog.media_id,
+                {row.media_id for row in linked_rows},
+            )
+            for row in linked_rows:
+                candidates = [
+                    newest_by_request_id.get(row.seer_request_id),
+                    newest_by_username.get(row.username),
+                    newest_by_media_type.get(row.media_type),
+                    newest_by_media_id.get(row.media_id),
+                    newest_requested,
+                ]
+                matching = [log for log in candidates if log is not None]
+                if not matching:
+                    continue
+                newest = max(
+                    matching,
+                    key=lambda log: (log.created_at or datetime.min, int(log.id or 0)),
+                )
+                payloads[int(row.id)] = self._decision_log_payload(newest)
+
+        if unlinked_rows:
+            unlinked_logs = list(
+                session.scalars(
+                    select(DecisionLog)
+                    .where(
+                        or_(
+                            *[
+                                and_(
+                                    DecisionLog.username == row.username,
+                                    DecisionLog.media_type == row.media_type,
+                                    DecisionLog.media_id == row.media_id,
+                                    DecisionLog.requested.is_(True),
+                                )
+                                for row in unlinked_rows
+                            ]
+                        )
+                    )
+                    .order_by(desc(DecisionLog.created_at), desc(DecisionLog.id))
+                )
+            )
+            for row in unlinked_rows:
+                newest = next(
+                    (
+                        log
+                        for log in unlinked_logs
+                        if log.username == row.username
+                        and log.media_type == row.media_type
+                        and log.media_id == row.media_id
+                        and bool(log.requested)
+                    ),
+                    None,
+                )
+                if newest is not None:
+                    payloads[int(row.id)] = self._decision_log_payload(newest)
+
+        return payloads
 
     @staticmethod
     def _request_supporter_lookup(
@@ -710,10 +849,7 @@ class VanguarrService:
                 )
             )
 
-            payload_cache = {
-                row.id: self._requested_media_payload(session, row)
-                for row in requested_rows
-            }
+            payload_cache = self._requested_media_payloads(session, requested_rows)
             supporter_lookup = self._request_supporter_lookup(session, requested_ids)
 
         history: list[dict[str, Any]] = []
@@ -2318,6 +2454,12 @@ class VanguarrService:
                 },
             )
 
+            decision_run_context = (
+                self._load_decision_run_context()
+                if not target_username and users
+                else None
+            )
+
             for user in users:
                 current_username = user.get("Name", "unknown")
                 if current_username not in processed_usernames:
@@ -2344,14 +2486,18 @@ class VanguarrService:
                             "errors": list(errors),
                         },
                     )
-                    prepared = await self._prepare_decision_candidates_for_user(user)
+                    context_token = _decision_run_context.set(decision_run_context)
+                    try:
+                        prepared = await self._prepare_decision_candidates_for_user(user)
+                    finally:
+                        _decision_run_context.reset(context_token)
                     profile_payload = prepared["profile_payload"]
                     viewing_history = prepared["viewing_history"]
                     candidates = prepared["shortlisted_candidates"]
                     requested_media_keys = set(prepared["requested_media_keys"])
                     for shared_match in prepared.get("shared_request_matches", []):
                         try:
-                            self.add_request_supporter(
+                            support_result = self.add_request_supporter(
                                 requested_media_id=int(shared_match.get("requested_media_id") or 0),
                                 username=str(current_username),
                                 source="decision_engine",
@@ -2363,6 +2509,13 @@ class VanguarrService:
                             )
                         except ValueError:
                             continue
+                        if decision_run_context is not None and support_result.get("created"):
+                            supporter_usernames = decision_run_context["request_supporters"].setdefault(
+                                int(shared_match.get("requested_media_id") or 0),
+                                [],
+                            )
+                            if current_username not in supporter_usernames:
+                                supporter_usernames.append(current_username)
                     scored += int(prepared["scored"] or 0)
                     skipped += int(prepared["skipped"] or 0)
                     completed_steps += 1
@@ -2529,6 +2682,8 @@ class VanguarrService:
                             if request_note:
                                 reasoning = f"{reasoning} Request outcome: {request_note}"
 
+                            new_request_row: RequestedMedia | None = None
+                            linked_request_row: RequestedMedia | None = None
                             with self.session_scope() as session:
                                 if should_request and error is None and request_tracked:
                                     existing_request = session.scalar(
@@ -2540,19 +2695,19 @@ class VanguarrService:
                                         )
                                     )
                                     if existing_request is None:
-                                        session.add(
-                                            RequestedMedia(
-                                                username=current_username,
-                                                media_type=candidate["media_type"],
-                                                media_id=candidate["media_id"],
-                                                media_title=candidate["title"],
-                                                source=", ".join(candidate["sources"]),
-                                                seer_request_id=request_id,
-                                            )
+                                        new_request_row = RequestedMedia(
+                                            username=current_username,
+                                            media_type=candidate["media_type"],
+                                            media_id=candidate["media_id"],
+                                            media_title=candidate["title"],
+                                            source=", ".join(candidate["sources"]),
+                                            seer_request_id=request_id,
                                         )
+                                        session.add(new_request_row)
                                     else:
                                         if request_id is not None and existing_request.seer_request_id is None:
                                             existing_request.seer_request_id = request_id
+                                            linked_request_row = existing_request
                                         if not str(existing_request.source or "").strip():
                                             existing_request.source = ", ".join(candidate["sources"])
                                     if request_created:
@@ -2575,6 +2730,12 @@ class VanguarrService:
                                         error=error,
                                     )
                                 )
+
+                            if decision_run_context is not None:
+                                if new_request_row is not None:
+                                    self._add_requested_media_to_run_context(decision_run_context, new_request_row)
+                                if linked_request_row is not None:
+                                    self._add_requested_media_to_run_context(decision_run_context, linked_request_row)
 
                             evaluated += 1
                             user_candidate_index += 1
@@ -5357,6 +5518,8 @@ class VanguarrService:
     def _resolve_tv_seed_media_ids_from_library_index(
         self,
         seeds: list[dict[str, Any]],
+        *,
+        library_rows: list[LibraryMedia] | None = None,
     ) -> list[dict[str, Any]]:
         tv_seeds = [seed for seed in seeds if str(seed.get("media_type") or "") == "tv"]
         if not tv_seeds:
@@ -5370,16 +5533,19 @@ class VanguarrService:
         if not title_keys:
             return [dict(seed) for seed in seeds]
 
-        with self.session_scope() as session:
-            rows = list(
-                session.scalars(
-                    select(LibraryMedia).where(
-                        LibraryMedia.media_type == "tv",
-                        LibraryMedia.state == "available",
-                        LibraryMedia.tmdb_id.is_not(None),
+        if library_rows is None:
+            with self.session_scope() as session:
+                rows = list(
+                    session.scalars(
+                        select(LibraryMedia).where(
+                            LibraryMedia.media_type == "tv",
+                            LibraryMedia.state == "available",
+                            LibraryMedia.tmdb_id.is_not(None),
+                        )
                     )
                 )
-            )
+        else:
+            rows = library_rows
 
         resolved_by_title: dict[str, LibraryMedia] = {}
         ambiguous_titles: set[str] = set()
@@ -7401,6 +7567,7 @@ class VanguarrService:
         peer_payload_overrides: dict[str, dict[str, Any]] | None = None,
         include_llm_enrichment: bool = True,
         progress_callback: Callable[[str, int, str], None] | None = None,
+        tv_library_rows: list[LibraryMedia] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         def emit_progress(summary_text: str, step: int, phase: str) -> None:
             if progress_callback is not None:
@@ -7422,7 +7589,10 @@ class VanguarrService:
             profile_summary=history_summary,
             limit=self.settings.recommendation_seed_limit,
         )
-        recommendation_seeds = self._resolve_tv_seed_media_ids_from_library_index(recommendation_seeds)
+        recommendation_seeds = self._resolve_tv_seed_media_ids_from_library_index(
+            recommendation_seeds,
+            library_rows=tv_library_rows,
+        )
         emit_progress(f"Mapping Seer neighborhoods for {username}.", 2, "seer_enrichment")
         history_summary = await self._enrich_profile_summary_with_seer(
             history_summary,
@@ -7466,6 +7636,7 @@ class VanguarrService:
         favorite_items: list[dict[str, Any]] | None = None,
         existing_payload: dict[str, Any] | None = None,
         peer_payload_overrides: dict[str, dict[str, Any]] | None = None,
+        tv_library_rows: list[LibraryMedia] | None = None,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
         stored_payload = existing_payload if isinstance(existing_payload, dict) else self.profile_store.read_payload(username)
         if ProfileStore.is_structured_payload(stored_payload):
@@ -7487,7 +7658,14 @@ class VanguarrService:
                 if key in history_summary:
                     live_payload[key] = history_summary[key]
             live_payload = self._with_live_profile_context(username, live_payload)
-            return live_payload, self._resolve_tv_seed_media_ids_from_library_index(recommendation_seeds), False
+            return (
+                live_payload,
+                self._resolve_tv_seed_media_ids_from_library_index(
+                    recommendation_seeds,
+                    library_rows=tv_library_rows,
+                ),
+                False,
+            )
 
         profile_payload, recommendation_seeds = await self._compose_profile_payload(
             username,
@@ -7496,6 +7674,7 @@ class VanguarrService:
             existing_payload=stored_payload,
             peer_payload_overrides=peer_payload_overrides,
             include_llm_enrichment=False,
+            tv_library_rows=tv_library_rows,
         )
         live_payload = self._with_live_profile_context(username, profile_payload)
         return live_payload, recommendation_seeds, int(live_payload.get("history_count") or 0) > 0
@@ -7567,6 +7746,70 @@ class VanguarrService:
             return "below_threshold"
         return None
 
+    @staticmethod
+    def _requested_row_precedes(candidate: RequestedMedia, existing: RequestedMedia) -> bool:
+        candidate_linked = candidate.seer_request_id is not None
+        existing_linked = existing.seer_request_id is not None
+        if candidate_linked != existing_linked:
+            return candidate_linked
+        candidate_created = candidate.created_at or datetime.min
+        existing_created = existing.created_at or datetime.min
+        return candidate_created > existing_created
+
+    @classmethod
+    def _add_requested_media_to_run_context(cls, context: dict[str, Any], row: RequestedMedia) -> None:
+        media_key = (row.media_type, row.media_id)
+        existing_row = context["requested_by_key"].get(media_key)
+        if existing_row is None or cls._requested_row_precedes(row, existing_row):
+            context["requested_by_key"][media_key] = row
+        context["requested_media_keys"].add(media_key)
+        title_key = (str(row.media_type or "").strip(), str(row.media_title or "").strip().lower())
+        if title_key[0] and title_key[1]:
+            existing_title_row = context["requested_by_title"].get(title_key)
+            if existing_title_row is None or cls._requested_row_precedes(row, existing_title_row):
+                context["requested_by_title"][title_key] = row
+            context["requested_title_keys"].add(title_key)
+
+    def _load_decision_run_context(self) -> dict[str, Any]:
+        with self.session_scope() as session:
+            requested_rows = list(
+                session.scalars(
+                    select(RequestedMedia).order_by(
+                        RequestedMedia.seer_request_id.is_(None).asc(),
+                        desc(RequestedMedia.created_at),
+                    )
+                )
+            )
+            requested_media_keys = self._requested_media_keys(session)
+            requested_title_keys = self._requested_title_keys(session)
+            library_context = self._build_library_match_context(session)
+            request_supporters = self._request_supporter_lookup(session, [row.id for row in requested_rows])
+            tv_library_rows = list(
+                session.scalars(
+                    select(LibraryMedia).where(
+                        LibraryMedia.media_type == "tv",
+                        LibraryMedia.state == "available",
+                        LibraryMedia.tmdb_id.is_not(None),
+                    )
+                )
+            )
+        requested_by_key: dict[tuple[str, int], RequestedMedia] = {}
+        requested_by_title: dict[tuple[str, str], RequestedMedia] = {}
+        for row in requested_rows:
+            requested_by_key.setdefault((row.media_type, row.media_id), row)
+            title_key = (str(row.media_type or "").strip(), str(row.media_title or "").strip().lower())
+            if title_key[0] and title_key[1]:
+                requested_by_title.setdefault(title_key, row)
+        return {
+            "requested_media_keys": requested_media_keys,
+            "requested_title_keys": requested_title_keys,
+            "requested_by_key": requested_by_key,
+            "requested_by_title": requested_by_title,
+            "request_supporters": request_supporters,
+            "library_context": library_context,
+            "tv_library_rows": tv_library_rows,
+        }
+
     async def _prepare_decision_candidates_for_user(
         self,
         user: dict[str, Any],
@@ -7574,6 +7817,7 @@ class VanguarrService:
         shortlist_limit: int | None = None,
         existing_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        run_context = _decision_run_context.get()
         current_username = str(user.get("Name") or "unknown")
         history = await self.media_server.get_playback_history(
             str(user.get("Id") or ""),
@@ -7581,11 +7825,15 @@ class VanguarrService:
         )
         favorite_items = await self._load_user_favorite_items(str(user.get("Id") or ""), username=current_username)
         stored_profile = existing_payload if isinstance(existing_payload, dict) else self.profile_store.read_payload(current_username)
+        runtime_profile_kwargs: dict[str, Any] = {}
+        if run_context is not None:
+            runtime_profile_kwargs["tv_library_rows"] = run_context.get("tv_library_rows")
         profile_payload, recommendation_seeds, should_persist = await self._prepare_runtime_profile_payload(
             current_username,
             history,
             favorite_items=favorite_items,
             existing_payload=stored_profile,
+            **runtime_profile_kwargs,
         )
         if should_persist:
             self.profile_store.write_payload(current_username, profile_payload)
@@ -7609,26 +7857,34 @@ class VanguarrService:
             candidate_pool,
             profile_summary=profile_payload,
         )
-        with self.session_scope() as session:
-            requested_rows = list(
-                session.scalars(
-                    select(RequestedMedia).order_by(
-                        RequestedMedia.seer_request_id.is_(None).asc(),
-                        desc(RequestedMedia.created_at),
+        if run_context is not None:
+            requested_media_keys = run_context["requested_media_keys"]
+            requested_title_keys = run_context["requested_title_keys"]
+            library_context = run_context["library_context"]
+            request_supporters = run_context["request_supporters"]
+            requested_by_key = run_context["requested_by_key"]
+            requested_by_title = run_context["requested_by_title"]
+        else:
+            with self.session_scope() as session:
+                requested_rows = list(
+                    session.scalars(
+                        select(RequestedMedia).order_by(
+                            RequestedMedia.seer_request_id.is_(None).asc(),
+                            desc(RequestedMedia.created_at),
+                        )
                     )
                 )
-            )
-            requested_media_keys = self._requested_media_keys(session)
-            requested_title_keys = self._requested_title_keys(session)
-            library_context = self._build_library_match_context(session)
-            request_supporters = self._request_supporter_lookup(session, [row.id for row in requested_rows])
-        requested_by_key: dict[tuple[str, int], RequestedMedia] = {}
-        requested_by_title: dict[tuple[str, str], RequestedMedia] = {}
-        for row in requested_rows:
-            requested_by_key.setdefault((row.media_type, row.media_id), row)
-            title_key = (str(row.media_type or "").strip(), str(row.media_title or "").strip().lower())
-            if title_key[0] and title_key[1]:
-                requested_by_title.setdefault(title_key, row)
+                requested_media_keys = self._requested_media_keys(session)
+                requested_title_keys = self._requested_title_keys(session)
+                library_context = self._build_library_match_context(session)
+                request_supporters = self._request_supporter_lookup(session, [row.id for row in requested_rows])
+            requested_by_key = {}
+            requested_by_title = {}
+            for row in requested_rows:
+                requested_by_key.setdefault((row.media_type, row.media_id), row)
+                title_key = (str(row.media_type or "").strip(), str(row.media_title or "").strip().lower())
+                if title_key[0] and title_key[1]:
+                    requested_by_title.setdefault(title_key, row)
 
         filtered_candidates: list[dict[str, Any]] = []
         shared_request_matches: list[dict[str, Any]] = []
