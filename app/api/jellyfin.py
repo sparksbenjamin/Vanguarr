@@ -4,6 +4,7 @@ from typing import Any
 from urllib.parse import quote
 
 from app.api.base import BaseAPIClient, ClientConfigError, ConnectionCheck
+from app.api.history_limit import trim_history_to_title_limit
 from app.core.settings import Settings
 
 
@@ -101,10 +102,12 @@ class JellyfinClient(BaseAPIClient):
             raise ClientConfigError("JELLYFIN_API_KEY is required to query playback history.")
 
         target_limit = limit
+        title_limit: int | None = None
         if target_limit is None and not settings.profile_use_full_history:
-            target_limit = settings.profile_history_limit
-        if target_limit is not None:
-            target_limit = max(1, int(target_limit))
+            title_limit = max(1, int(settings.profile_history_limit))
+        elif target_limit is not None:
+            title_limit = max(1, int(target_limit))
+        target_limit = None
 
         page_size = min(target_limit or 200, 200)
         start_index = 0
@@ -144,6 +147,8 @@ class JellyfinClient(BaseAPIClient):
             if len(batch) < page_size:
                 break
 
+        if title_limit is not None:
+            return trim_history_to_title_limit(items, title_limit)
         if target_limit is not None:
             return items[:target_limit]
         return items

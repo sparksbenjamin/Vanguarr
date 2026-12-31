@@ -114,7 +114,8 @@ class Settings(BaseSettings):
     heart_request_poll_cron: str = "*/5 * * * *"
     health_cache_seconds: int = 30
     profile_history_limit: int = 40
-    profile_use_full_history: bool = False
+    profile_use_full_history: bool = True
+    profile_history_half_life_days: int = 90
     profile_recent_signal_weight_percent: int = 75
     profile_architect_max_output_tokens: int = 384
     profile_architect_top_titles_limit: int = 8
@@ -211,6 +212,16 @@ class Settings(BaseSettings):
         numeric = int(value)
         if not 0 <= numeric <= 200:
             raise ValueError("Recent momentum weight must be between 0 and 200.")
+        return numeric
+
+    @field_validator("profile_history_half_life_days", mode="before")
+    @classmethod
+    def validate_profile_history_half_life_days(cls, value: object) -> object:
+        if value in ("", None):
+            return 90
+        numeric = int(value)
+        if not 1 <= numeric <= 3650:
+            raise ValueError("History half-life must be between 1 and 3650 days.")
         return numeric
 
     @field_validator("suggestion_ai_threshold", mode="before")
@@ -711,7 +722,17 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         key="profile_history_limit",
         label="Profile History Limit",
         group="Tuning",
-        description="How many playback events are used per user when full-history mode is off.",
+        description="How many recently watched titles are used per user when full-history mode is off.",
+        input_type="number",
+    ),
+    SettingFieldDefinition(
+        key="profile_history_half_life_days",
+        label="History Decay Half-Life (Days)",
+        group="Tuning",
+        description=(
+            "Half-life in days for weighting watched titles when the history-decay profile is active. "
+            "Default 90 days."
+        ),
         input_type="number",
     ),
     SettingFieldDefinition(

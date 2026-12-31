@@ -86,7 +86,9 @@ Important behavior:
 | `SUGGESTION_RECENT_COOLDOWN_DAYS` | `14` | Days to suppress recently watched titles from Suggested For You |
 | `SUGGESTION_REPEAT_WATCH_CUTOFF` | `3` | Watch count at which a title is treated as rewatch territory instead of discovery |
 | `REQUEST_THRESHOLD` | `0.72` | Minimum hybrid confidence required to request |
-| `PROFILE_HISTORY_LIMIT` | `40` | Watch-history items considered per user |
+| `PROFILE_HISTORY_LIMIT` | `40` | Recently watched titles considered per user when full-history mode is off |
+| `PROFILE_USE_FULL_HISTORY` | `true` | Fetch all available playback history for profile rebuilds, decision runs and suggestions |
+| `PROFILE_HISTORY_HALF_LIFE_DAYS` | `90` | Half-life in days for the history time-decay profile variant |
 | `CANDIDATE_LIMIT` | `160` | Pre-rank candidate pool limit |
 | `TRENDING_CANDIDATE_LIMIT` | `100` | Max trending titles mixed into the pool |
 | `DECISION_SHORTLIST_LIMIT` | `15` | Diversified shortlist size before LLM review |

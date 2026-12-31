@@ -66,8 +66,8 @@ Treat differences at these counts as noise, not progress.
 ## Variants
 
 `baseline` wraps the current production scoring unchanged: newest 40 episode plays
-(`profile_use_full_history` off and `profile_history_limit` 40), the 12-play recent window, the
-global genre cap and the existing `format_fit`. Later scoring steps add named variants to the
+(the pre-step-2 default frozen in the judge even though new installs now default to full
+history), the 12-play recent window, the global genre cap and the existing `format_fit`. Later scoring steps add named variants to the
 registry in `app/core/scoring.py`. A variant replaces baseline only where the judge shows a
 gain, behind the `scoring_version` setting added with those steps; the default stays `baseline`
 until the live baseline has been reviewed.

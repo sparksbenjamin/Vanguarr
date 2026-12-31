@@ -10,6 +10,7 @@ from typing import Any, Callable
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 from app.core.genre_vocab import canonical_genre, canonical_genres
+from app.core.scoring_history import build_full_history_decayed_profile
 from app.core.services import VanguarrService
 
 
@@ -168,6 +169,14 @@ def step1_genre_vocab_rank_candidates(
     return baseline_rank_candidates(profile_summary, canonical_candidates)
 
 
+def step2_history_decay_build_profile(
+    username: str,
+    history: list[dict[str, Any]],
+    hearts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return build_full_history_decayed_profile(username, history, hearts)
+
+
 @dataclass(frozen=True)
 class ScoringVariant:
     name: str
@@ -197,6 +206,15 @@ VARIANTS: dict[str, ScoringVariant] = {
         ),
         build_profile=step1_genre_vocab_build_profile,
         rank_candidates=step1_genre_vocab_rank_candidates,
+    ),
+    "step2_history_decay": ScoringVariant(
+        name="step2_history_decay",
+        description=(
+            "Step 2: full playback history per title with an exponential time decay "
+            "(90-day half-life), replacing the 40-episode cutoff and 12-play recent window."
+        ),
+        build_profile=step2_history_decay_build_profile,
+        rank_candidates=baseline_rank_candidates,
     ),
 }
 
