@@ -69,6 +69,16 @@ SECTION_DESCRIPTIONS: dict[str, str] = {
     "Scheduling": "Control the built-in scheduler and its live cron expressions.",
     "Tuning": "Adjust thresholds, history depth, pool sizing, and recommendation heuristics.",
     "LLM": "Set global LLM defaults that apply across the provider chain.",
+    "Viewing Record": (
+        "Keep a local viewing record per person and title: playback sessions from the Playback "
+        "Reporting plugin when it is installed, or recorded from Jellyfin's active sessions "
+        "otherwise. Raw rows stay in Vanguarr's own database and expire after the retention window."
+    ),
+    "Library Facts": (
+        "Background TMDb facts for the whole library (keywords, credits, collection, "
+        "recommendation lists) cached in Vanguarr's local database and refreshed slowly. "
+        "Fetched from TMDb only while this switch is on and TMDb is configured."
+    ),
 }
 
 
@@ -283,6 +293,12 @@ async def lifespan(app: FastAPI):
     )
     background_runner = BackgroundEngineRunner(service)
     recovered_task_runs = service.recover_interrupted_tasks()
+    try:
+        from app.core.v041_lists import kickoff_fill_if_pending
+
+        kickoff_fill_if_pending(service, background_runner)
+    except Exception:  # noqa: BLE001 - the first-fill kickoff must never block startup
+        logging.getLogger("vanguarr").exception("V-041 first-fill kickoff failed")
     scheduler = EngineScheduler(live_settings, service, background_runner)
     health_monitor = HealthMonitor(
         media_server=media_server,
@@ -358,6 +374,7 @@ async def root(request: Request) -> HTMLResponse:
             "recent_logs": service.get_logs(limit=8),
             "task_runs": service.get_task_runs(limit=6),
             "profiles": service.list_profiles(),
+            "list_feedback": service.get_list_feedback(),
             "scheduler_jobs": request.app.state.scheduler.snapshot(),
             "settings": settings,
             "health_service_labels": {
@@ -654,6 +671,13 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
     settings = current_settings(request.app, force=True)
     library_sync_snapshot = request.app.state.vanguarr.get_library_sync_snapshot()
     request_status_sync_snapshot = request.app.state.vanguarr.get_request_status_sync_snapshot()
+    viewing_record_snapshot = None
+    if settings_page_def.slug == "viewing-record":
+        viewing_record_snapshot = request.app.state.vanguarr.get_viewing_record_snapshot()
+    library_facts_snapshot = None
+    if settings_page_def.slug == "library-facts":
+        library_facts_snapshot = request.app.state.vanguarr.get_library_facts_snapshot()
+    v041_fill = request.app.state.vanguarr.get_v041_fill_status()
     return templates.TemplateResponse(
         request=request,
         name="settings.html",
@@ -670,6 +694,9 @@ async def settings_page(request: Request, section_slug: str) -> HTMLResponse:
             "jellyfin_plugin_repository_url": VANGUARR_JELLYFIN_PLUGIN_REPOSITORY_URL,
             "library_sync_snapshot": library_sync_snapshot,
             "request_status_sync_snapshot": request_status_sync_snapshot,
+            "viewing_record_snapshot": viewing_record_snapshot,
+            "library_facts_snapshot": library_facts_snapshot,
+            "v041_fill": v041_fill,
         },
     )
 
@@ -818,6 +845,90 @@ async def library_sync_status(request: Request) -> JSONResponse:
                 "last_seen_at": snapshot["last_seen_at"].isoformat() if snapshot["last_seen_at"] else None,
                 "last_task": task_snapshot,
             },
+        }
+    )
+
+
+@app.post("/api/settings/viewing-record/run")
+async def run_viewing_record_now(request: Request) -> JSONResponse:
+    settings = current_settings(request.app, force=True)
+    if not settings.viewing_record_enabled:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "detail": "Turn Viewing Record on and save the Viewing Record settings before running it.",
+            },
+        )
+    started, message = request.app.state.background_runner.launch_viewing_record()
+    return JSONResponse(
+        {
+            "ok": True,
+            "started": started,
+            "detail": message,
+        }
+    )
+
+
+@app.get("/api/settings/viewing-record/status")
+async def viewing_record_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_viewing_record_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
+        }
+    )
+
+
+@app.post("/api/settings/library-facts/run")
+async def run_library_facts_now(request: Request) -> JSONResponse:
+    settings = current_settings(request.app, force=True)
+    if not settings.library_facts_enabled:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "detail": "Turn Library Facts on and save the Library Facts settings before running it.",
+            },
+        )
+    started, message = request.app.state.background_runner.launch_library_facts()
+    return JSONResponse(
+        {
+            "ok": True,
+            "started": started,
+            "detail": message,
+        }
+    )
+
+
+@app.get("/api/settings/library-facts/status")
+async def library_facts_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_library_facts_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
+        }
+    )
+
+
+@app.post("/api/settings/v041-lists/run")
+async def run_v041_lists_now(request: Request) -> JSONResponse:
+    started, message = request.app.state.background_runner.launch_v041_lists()
+    return JSONResponse({"ok": True, "started": started, "detail": message})
+
+
+@app.get("/api/settings/v041-lists/status")
+async def v041_lists_status(request: Request) -> JSONResponse:
+    snapshot = request.app.state.vanguarr.get_v041_lists_snapshot()
+    return JSONResponse(
+        {
+            "ok": True,
+            "snapshot": snapshot,
+            "task": snapshot.get("task"),
         }
     )
 

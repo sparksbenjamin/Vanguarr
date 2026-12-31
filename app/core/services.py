@@ -23,10 +23,11 @@ from app.api.llm import LLMClient
 from app.api.media_server import MediaServerClientProtocol
 from app.api.seer import SeerClient, SeerRequestResult
 from app.api.tmdb import TMDbClient
-from app.core import heart_requests
+from app.core import heart_requests, library_facts, v041_lists, viewing_merge, viewing_record
 from app.core.models import (
     DecisionLog,
     LibraryMedia,
+    PlaybackSession,
     RequestOutcomeEvent,
     RequestedMedia,
     RequestedMediaSupporter,
@@ -43,6 +44,7 @@ from app.core.prompts import (
 )
 from app.core.run_summary import failed_user_summary_suffix
 from app.core.settings import Settings
+from app.core.v041_phantom import filter_phantom_history_items
 
 
 logger = logging.getLogger("vanguarr.service")
@@ -68,6 +70,21 @@ def normalize_jellyfin_user_id(value: str | None) -> str | None:
 
 
 class VanguarrService:
+    # Fields the library sync asks Jellyfin for today. A stored row whose payload lacks one of
+    # these (but the fresh item now carries it) is rewritten once, so upgraded installs pick up
+    # newly requested fields such as DateCreated.
+    LIBRARY_REQUESTED_FIELDS = (
+        "Overview",
+        "Genres",
+        "CommunityRating",
+        "ProviderIds",
+        "ProductionYear",
+        "PremiereDate",
+        "DateCreated",
+        "Path",
+        "OfficialRating",
+    )
+
     def __init__(
         self,
         *,
@@ -205,6 +222,121 @@ class VanguarrService:
         """Run one heart poll: capture baselines, queue new on-demand hearts, submit the due ones."""
 
         return await heart_requests.run_heart_request_poll(self, trigger_source=trigger_source, now=now)
+
+    async def run_viewing_record(
+        self,
+        *,
+        trigger_source: str = "manual",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Run one viewing-record sync: import or record sessions, clean, link plays, purge."""
+
+        return await viewing_record.run_viewing_record(self, trigger_source=trigger_source, now=now)
+
+    def get_viewing_record_snapshot(self) -> dict[str, Any]:
+        """Snapshot of the local viewing record for the settings page and API."""
+
+        return viewing_record.build_snapshot(self)
+
+    def get_viewing_record(self, username: str | None = None) -> dict[str, Any]:
+        """Per-title and per-person viewing stats from the locally kept sessions."""
+
+        return viewing_record.build_viewing_record(self, username)
+
+    async def run_library_facts(
+        self,
+        *,
+        trigger_source: str = "manual",
+        now: datetime | None = None,
+        limit: int | None = None,
+        sleep: Any = None,
+    ) -> dict[str, Any]:
+        """Run one background TMDb library-facts pass (fetch/refresh due titles)."""
+
+        return await library_facts.run_library_facts(
+            self,
+            trigger_source=trigger_source,
+            now=now,
+            limit=limit,
+            sleep=sleep,
+        )
+
+    def get_library_facts_snapshot(self) -> dict[str, Any]:
+        """Snapshot of the library-facts cache for the settings page and API."""
+
+        return library_facts.build_snapshot(self)
+
+    def get_tmdb_facts(self, title_keys: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        """Cached TMDb facts (contract section 4) for scoring/judge/export."""
+
+        return library_facts.load_tmdb_facts(self, title_keys)
+
+    async def get_merged_viewing(
+        self,
+        *,
+        now: datetime | None = None,
+        include_history: bool = True,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Merged viewing record (contract section 3): sessions plus deduped Jellyfin history."""
+
+        return await viewing_merge.build_merged_viewing(
+            self,
+            now=now,
+            include_history=include_history,
+            diagnostics=diagnostics,
+        )
+
+    async def get_recipe_input(
+        self,
+        username: str,
+        *,
+        now: datetime | None = None,
+        include_history: bool = True,
+    ) -> dict[str, Any]:
+        """Contract section 5 input for one person (library, access, viewing, household, facts)."""
+
+        return await viewing_merge.build_recipe_input(
+            self,
+            username,
+            now=now,
+            include_history=include_history,
+        )
+
+    async def get_judge_export(self, *, now: datetime | None = None, include_history: bool = True) -> dict[str, Any]:
+        """Contract section 6 judge export (in-process)."""
+
+        from app.core.v041_export import build_judge_export
+
+        return await build_judge_export(self, now=now, include_history=include_history)
+
+    async def run_v041_lists(
+        self,
+        *,
+        trigger: str = "manual",
+        usernames: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Fast V-041 list refresh (recipe path, no model calls)."""
+
+        return await v041_lists.refresh_v041_lists(
+            self, trigger=trigger, usernames=usernames, now=now
+        )
+
+    def get_v041_lists_snapshot(self) -> dict[str, Any]:
+        """V-041 list refresh state and the shown-list feedback counter."""
+
+        return v041_lists.build_snapshot(self)
+
+    def get_list_feedback(self) -> dict[str, Any]:
+        """How many started titles had been on a shown list before."""
+
+        return v041_lists.build_list_feedback(self)
+
+    def get_v041_fill_status(self) -> dict[str, Any]:
+        """Whether the V-041 first fill (library facts and session item details) is complete."""
+
+        return v041_lists.fill_status(self)
 
     def get_recent_heart_requests(self, username: str, limit: int = 10) -> list[dict[str, Any]]:
         cleaned_username = str(username or "").strip()
@@ -410,6 +542,9 @@ class VanguarrService:
             "decision_preview": "Decision Dry Run",
             "backtesting": "Backtesting",
             "heart_requests": "Heart to Seer",
+            "viewing_record": "Viewing Record",
+            "library_facts": "Library Facts",
+            "v041_lists": "V-041 Lists",
         }
         normalized = str(engine or "").strip()
         return labels.get(normalized, normalized.replace("_", " ").title() or "System")
@@ -1682,6 +1817,7 @@ class VanguarrService:
                 self.media_server.get_playback_history(user_id, None),
                 self._load_user_favorite_items(user_id, username=current_username),
             )
+            history = self._filter_phantom_playback_history(current_username, history)
             baseline_history, holdout_history = self._split_history_for_backtest(history, cutoff_ts=cutoff_ts)
             return {
                 "user": user,
@@ -1833,10 +1969,32 @@ class VanguarrService:
                     genre_limit=self.settings.genre_candidate_limit,
                     trending_limit=self.settings.trending_candidate_limit,
                 )
-                ranked_candidates = self._rank_candidate_pool(
-                    candidate_pool,
-                    profile_summary=profile_payload,
+                scoring_version = str(
+                    getattr(self.settings, "scoring_version", "baseline") or "baseline"
+                ).strip().lower()
+                scoring_context = (
+                    self._v040_scoring_context(
+                        current_username,
+                        baseline_history,
+                        favorite_items,
+                        candidate_pool,
+                        cutoff=cutoff_ts,
+                    )
+                    if scoring_version != "baseline"
+                    else None
                 )
+                if scoring_version == "baseline":
+                    ranked_candidates = self._rank_candidate_pool(
+                        candidate_pool,
+                        profile_summary=profile_payload,
+                    )
+                else:
+                    ranked_candidates = self._rank_candidate_pool(
+                        candidate_pool,
+                        profile_summary=profile_payload,
+                        scoring_version=scoring_version,
+                        scoring_context=scoring_context,
+                    )
                 baseline_context = self._build_media_item_match_context(baseline_history)
                 holdout_context = self._build_media_item_match_context(holdout_history)
                 favorite_context = self._build_media_item_match_context(favorite_items)
@@ -1864,10 +2022,11 @@ class VanguarrService:
                     filtered_candidates,
                     limit=self.settings.tmdb_candidate_enrichment_limit,
                 )
-                filtered_candidates = self._rank_candidate_pool(
-                    filtered_candidates,
-                    profile_summary=profile_payload,
-                )
+                if scoring_version == "baseline":
+                    filtered_candidates = self._rank_candidate_pool(
+                        filtered_candidates,
+                        profile_summary=profile_payload,
+                    )
                 shortlisted_candidates = self._diversify_candidates(
                     filtered_candidates,
                     limit=normalized_shortlist,
@@ -2132,6 +2291,7 @@ class VanguarrService:
                         user["Id"],
                         self._playback_history_limit(),
                     )
+                    history = self._filter_phantom_playback_history(current_username, history)
                     favorite_items = await self._load_user_favorite_items(str(user["Id"] or ""), username=current_username)
                     watch_sync = self.sync_watched_request_outcomes_from_history(
                         username=current_username,
@@ -3339,6 +3499,16 @@ class VanguarrService:
             session.add_all(rows)
             session.commit()
 
+        try:
+            viewing_record.record_stremio_impressions(
+                self,
+                current_username,
+                rows,
+                scoring_version=str(getattr(self.settings, "scoring_version", "baseline") or "baseline"),
+            )
+        except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
+            logger.exception("Could not record Stremio impressions for %s", current_username)
+
         return {
             "username": current_username,
             "stored": len(rows),
@@ -3773,6 +3943,9 @@ class VanguarrService:
                             current_fingerprint != str(payload["content_fingerprint"])
                             or row.state != "available"
                             or bool(row.on_demand) != bool(payload.get("on_demand"))
+                            or self._stored_payload_lacks_requested_fields(
+                                row.payload_json, payload["payload_json"]
+                            )
                         ):
                             updated += 1
                             material_changes += 1
@@ -4608,6 +4781,7 @@ class VanguarrService:
             jellyfin_user_id,
             self._playback_history_limit(),
         )
+        history = self._filter_phantom_playback_history(current_username, history)
         favorite_items = await self._load_user_favorite_items(jellyfin_user_id, username=current_username)
         stored_profile = self.profile_store.read_payload(current_username)
         profile_payload, recommendation_seeds, should_persist = await self._prepare_runtime_profile_payload(
@@ -4641,10 +4815,29 @@ class VanguarrService:
             if self._candidate_feedback_block_reason(candidate, profile_payload) is None
             and self._suggestion_exclusion_reason(candidate, exclusion_context) is None
         ]
-        ranked_candidates = self._rank_candidate_pool(
-            filtered_candidates,
-            profile_summary=profile_payload,
+        scoring_version = str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower()
+        scoring_context = (
+            self._v040_scoring_context(
+                current_username,
+                history,
+                favorite_items,
+                available_candidates,
+            )
+            if scoring_version != "baseline"
+            else None
         )
+        if scoring_version == "baseline":
+            ranked_candidates = self._rank_candidate_pool(
+                filtered_candidates,
+                profile_summary=profile_payload,
+            )
+        else:
+            ranked_candidates = self._rank_candidate_pool(
+                filtered_candidates,
+                profile_summary=profile_payload,
+                scoring_version=scoring_version,
+                scoring_context=scoring_context,
+            )
         ai_candidates, ai_scored, ai_reused = await self._score_suggestion_candidates_with_ai(
             ranked_candidates,
             username=current_username,
@@ -4720,6 +4913,15 @@ class VanguarrService:
                     )
                 )
 
+        try:
+            viewing_record.record_suggested_impressions(
+                self,
+                current_username,
+                selected_candidates,
+                scoring_version=str(getattr(self.settings, "scoring_version", "baseline") or "baseline"),
+            )
+        except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
+            logger.exception("Could not record suggestion impressions for %s", current_username)
         emit_progress(f"Completed suggestion refresh for {current_username}.", 5, "complete")
         return {
             "username": current_username,
@@ -4808,7 +5010,8 @@ class VanguarrService:
                 shortlist,
                 limit=min(self.settings.tmdb_candidate_enrichment_limit, len(shortlist)),
             )
-            shortlist = self._rank_candidate_pool(shortlist, profile_summary=profile_payload)
+            if str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower() == "baseline":
+                shortlist = self._rank_candidate_pool(shortlist, profile_summary=profile_payload)
 
             for candidate in shortlist:
                 features = candidate.setdefault("recommendation_features", {})
@@ -5796,7 +5999,19 @@ class VanguarrService:
         candidates: list[dict[str, Any]],
         *,
         profile_summary: dict[str, Any],
+        scoring_version: str = "baseline",
+        scoring_context: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        version = str(scoring_version or "baseline").strip().lower()
+        if version != "baseline":
+            from app.core.scoring_release import rank_candidates_for_version
+
+            return rank_candidates_for_version(
+                candidates,
+                profile_summary=profile_summary,
+                scoring_version=version,
+                scoring_context=scoring_context,
+            )
         enriched = [cls._annotate_candidate(candidate, profile_summary=profile_summary) for candidate in candidates]
         enriched.sort(
             key=lambda item: (
@@ -5807,6 +6022,68 @@ class VanguarrService:
             )
         )
         return enriched
+
+    def _v040_scoring_context(
+        self,
+        username: str,
+        history: list[dict[str, Any]],
+        favorite_items: list[dict[str, Any]],
+        candidate_pool: list[dict[str, Any]],
+        *,
+        cutoff: float | None = None,
+    ) -> dict[str, Any]:
+        from app.core.scoring_release import build_scoring_context, household_profiles_from_store
+
+        return build_scoring_context(
+            username=username,
+            history=history,
+            hearts=favorite_items,
+            candidate_pool=candidate_pool,
+            peer_profiles=household_profiles_from_store(
+                self.profile_store,
+                current_username=username,
+            ),
+            cutoff=cutoff,
+        )
+
+    def _filter_phantom_playback_history(
+        self,
+        username: str,
+        history: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        items = [item for item in history if isinstance(item, dict)]
+        provider = str(getattr(self.settings, "media_server_provider", "jellyfin") or "jellyfin").strip().lower()
+        if provider != "jellyfin":
+            return items
+        session_item_ids: set[str] = set()
+        session_series_ids: set[str] = set()
+        try:
+            with self.session_scope() as session:
+                rows = list(
+                    session.scalars(
+                        select(PlaybackSession).where(PlaybackSession.username == username)
+                    )
+                )
+                for row in rows:
+                    if bool(getattr(row, "is_invalid", False)):
+                        continue
+                    item_id = str(getattr(row, "item_id", "") or "").strip()
+                    series_id = str(getattr(row, "series_id", "") or "").strip()
+                    if item_id:
+                        session_item_ids.add(item_id)
+                    if series_id:
+                        session_series_ids.add(series_id)
+        except Exception:
+            logger.debug(
+                "Phantom playback filter could not read local sessions for user=%s",
+                username,
+                exc_info=True,
+            )
+        return filter_phantom_history_items(
+            items,
+            session_item_ids=session_item_ids,
+            session_series_ids=session_series_ids,
+        )
 
     @classmethod
     def _annotate_candidate(
@@ -6327,6 +6604,12 @@ class VanguarrService:
             f"people {float(breakdown.get('tmdb_people', 0.0)):.2f}, "
             f"brands {float(breakdown.get('tmdb_brands', 0.0)):.2f}."
         )
+        v040_breakdown = features.get("v040_score_breakdown")
+        if isinstance(v040_breakdown, dict) and v040_breakdown:
+            source_text = ", ".join(
+                f"{source} {float(value):.2f}" for source, value in v040_breakdown.items()
+            )
+            reasoning += f" V-040 sources: {source_text}."
         if llm_vote == "UNAVAILABLE":
             return reasoning + " LLM unavailable, so the final score used the code-driven score only."
         if decision == "IGNORE" and llm_vote == "REQUEST":
@@ -6357,6 +6640,12 @@ class VanguarrService:
             f"people {float(breakdown.get('tmdb_people', 0.0)):.2f}, "
             f"brands {float(breakdown.get('tmdb_brands', 0.0)):.2f}."
         )
+        v040_breakdown = features.get("v040_score_breakdown")
+        if isinstance(v040_breakdown, dict) and v040_breakdown:
+            source_text = ", ".join(
+                f"{source} {float(value):.2f}" for source, value in v040_breakdown.items()
+            )
+            reasoning += f" V-040 sources: {source_text}."
         llm_vote = str(features.get("llm_vote") or "UNAVAILABLE")
         llm_reasoning = str(features.get("llm_reasoning") or "").strip()
         if llm_vote == "UNAVAILABLE":
@@ -7816,6 +8105,7 @@ class VanguarrService:
             str(user.get("Id") or ""),
             self._playback_history_limit(),
         )
+        history = self._filter_phantom_playback_history(current_username, history)
         favorite_items = await self._load_user_favorite_items(str(user.get("Id") or ""), username=current_username)
         stored_profile = existing_payload if isinstance(existing_payload, dict) else self.profile_store.read_payload(current_username)
         runtime_profile_kwargs: dict[str, Any] = {}
@@ -7846,10 +8136,29 @@ class VanguarrService:
         )
         watched_context = self._build_media_item_match_context(history)
         favorite_context = self._build_media_item_match_context(favorite_items)
-        ranked_candidates = self._rank_candidate_pool(
-            candidate_pool,
-            profile_summary=profile_payload,
+        scoring_version = str(getattr(self.settings, "scoring_version", "baseline") or "baseline").strip().lower()
+        scoring_context = (
+            self._v040_scoring_context(
+                current_username,
+                history,
+                favorite_items,
+                candidate_pool,
+            )
+            if scoring_version != "baseline"
+            else None
         )
+        if scoring_version == "baseline":
+            ranked_candidates = self._rank_candidate_pool(
+                candidate_pool,
+                profile_summary=profile_payload,
+            )
+        else:
+            ranked_candidates = self._rank_candidate_pool(
+                candidate_pool,
+                profile_summary=profile_payload,
+                scoring_version=scoring_version,
+                scoring_context=scoring_context,
+            )
         if run_context is not None:
             requested_media_keys = run_context["requested_media_keys"]
             requested_title_keys = run_context["requested_title_keys"]
@@ -7929,10 +8238,19 @@ class VanguarrService:
             filtered_candidates,
             limit=self.settings.tmdb_candidate_enrichment_limit,
         )
-        filtered_candidates = self._rank_candidate_pool(
+        filtered_candidates, parental_blocked = await self._filter_candidates_for_parental_limit(
+            current_username,
+            user,
             filtered_candidates,
-            profile_summary=profile_payload,
         )
+        if parental_blocked:
+            skipped += parental_blocked
+            skip_reasons["parental_rating"] += parental_blocked
+        if scoring_version == "baseline":
+            filtered_candidates = self._rank_candidate_pool(
+                filtered_candidates,
+                profile_summary=profile_payload,
+            )
         shortlisted_candidates = self._diversify_candidates(
             filtered_candidates,
             limit=shortlist_limit or self.settings.decision_shortlist_limit,
@@ -7955,6 +8273,21 @@ class VanguarrService:
             "skip_reasons": dict(skip_reasons),
             "persisted_profile": should_persist,
         }
+
+    async def _filter_candidates_for_parental_limit(
+        self,
+        username: str,
+        user: dict[str, Any],
+        candidates: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Apply the account's Jellyfin parental limit to today's candidate shortlist."""
+        from app.core import parental
+
+        try:
+            return await parental.filter_legacy_candidates(self, user, candidates)
+        except Exception:  # noqa: BLE001 - anything unexpected fails closed
+            logger.exception("Parental filtering failed for %s; withholding suggestions.", username)
+            return [], len(candidates)
 
     def _load_peer_profile_payloads(
         self,
@@ -9022,6 +9355,7 @@ class VanguarrService:
             "vote_count": 0,
             "popularity": 0,
             "release_date": release_date,
+            "library_added_at": str(item.get("DateCreated") or item.get("DateAdded") or ""),
             "sources": ["library:available"],
             "source_lanes": ["available_library"],
             "media_info": {"status": "available"},
@@ -9052,6 +9386,7 @@ class VanguarrService:
             "tmdb_id": cls._coerce_int(external_ids.get("tmdb")),
             "tvdb_id": cls._coerce_int(external_ids.get("tvdb")),
             "imdb_id": str(external_ids.get("imdb") or "").strip() or None,
+            "library_added_at": str(candidate.get("library_added_at") or ""),
             "payload_json": json.dumps(item, ensure_ascii=True),
         }
         payload["content_fingerprint"] = cls._build_library_content_fingerprint(payload)
@@ -9071,8 +9406,35 @@ class VanguarrService:
             "tmdb_id": payload.get("tmdb_id"),
             "tvdb_id": payload.get("tvdb_id"),
             "imdb_id": payload.get("imdb_id"),
+            "library_added_at": str(payload.get("library_added_at") or ""),
         }
         return cls._stable_json_fingerprint(fingerprint_payload)
+
+    @classmethod
+    def _stored_payload_lacks_requested_fields(cls, stored_payload_json: Any, fresh_payload_json: Any) -> bool:
+        """True when the fresh item has a requested field that the stored payload does not.
+
+        The fresh item comes from a fetch that asked for LIBRARY_REQUESTED_FIELDS, so a field
+        present there and missing from the stored payload means the row predates that request.
+        Fields Jellyfin omits (because the item has none) are absent from both and never trigger
+        a rewrite, so each upgraded row is rewritten once and then stays unchanged.
+        """
+        try:
+            fresh = json.loads(fresh_payload_json) if isinstance(fresh_payload_json, str) else fresh_payload_json
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(fresh, dict):
+            return False
+        try:
+            stored = json.loads(stored_payload_json) if isinstance(stored_payload_json, str) else stored_payload_json
+        except (TypeError, ValueError):
+            return True
+        if not isinstance(stored, dict):
+            return True
+        return any(
+            field in fresh and field not in stored
+            for field in cls.LIBRARY_REQUESTED_FIELDS
+        )
 
     @staticmethod
     def _normalize_library_folder(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -9118,7 +9480,19 @@ class VanguarrService:
             genres = []
 
         release_date = row.release_date or (str(row.production_year) if row.production_year is not None else None)
-        return {
+        library_added_at = ""
+        tmdb_details: dict[str, Any] | None = None
+        try:
+            stored_payload = json.loads(row.payload_json or "{}")
+            if isinstance(stored_payload, dict):
+                library_added_at = str(
+                    stored_payload.get("DateCreated") or stored_payload.get("DateAdded") or ""
+                )
+                if isinstance(stored_payload.get("tmdb_details"), dict):
+                    tmdb_details = stored_payload["tmdb_details"]
+        except (TypeError, json.JSONDecodeError):
+            library_added_at = ""
+        candidate = {
             "media_type": row.media_type,
             "media_id": cls._stable_candidate_media_id(row.media_type, row.title, external_ids, release_date),
             "title": row.title,
@@ -9128,11 +9502,15 @@ class VanguarrService:
             "vote_count": 0,
             "popularity": 0,
             "release_date": release_date,
+            "library_added_at": library_added_at,
             "sources": ["library:indexed"],
             "source_lanes": ["available_library"],
             "media_info": {"status": row.state},
             "external_ids": external_ids,
         }
+        if tmdb_details:
+            candidate["tmdb_details"] = tmdb_details
+        return candidate
 
     @classmethod
     def _build_watched_external_keys(cls, history: list[dict[str, Any]]) -> set[tuple[str, str, str]]:

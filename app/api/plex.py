@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.api.base import BaseAPIClient, ClientConfigError, ConnectionCheck
+from app.api.history_limit import trim_history_to_title_limit
 from app.core.settings import Settings
 
 
@@ -124,7 +125,8 @@ class PlexClient(BaseAPIClient):
         max_items = limit
         if max_items is None and not settings.profile_use_full_history:
             max_items = settings.profile_history_limit
-        history_items = await self._get_history_items(account_id=user_id, limit=max_items)
+        title_limit = max_items
+        history_items = await self._get_history_items(account_id=user_id, limit=None)
         rating_keys = {
             rating_key
             for rating_key in (
@@ -142,6 +144,8 @@ class PlexClient(BaseAPIClient):
             normalized_item = self._normalize_history_item(item, metadata)
             if normalized_item is not None:
                 normalized.append(normalized_item)
+        if title_limit is not None:
+            return trim_history_to_title_limit(normalized, max(1, int(title_limit)))
         return normalized
 
     async def get_favorite_items(self, user_id: str, limit: int | None = None) -> list[dict[str, Any]]:

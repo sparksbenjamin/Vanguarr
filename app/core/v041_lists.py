@@ -1,0 +1,547 @@
+"""V-041 fast list refresh: the recipe path with NO model calls.
+
+When the V-041 recipe (`scoring_version = v041_recipe`) is active, Vanguarr rebuilds each
+person's Suggested For You snapshot and Stremio catalog from the merged viewing record, the
+library titles and the cached TMDb facts, using the pure `v041_scoring.score_recipe` function.
+The path runs daily and shortly after someone finishes something (the viewing-record sync calls
+`refresh_v041_lists` when a session reached 90% of the title's runtime), and every shown list is
+recorded with the scoring version so real use can be measured.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime
+from typing import Any, Callable
+
+from sqlalchemy import delete, select
+
+from app.api.base import ClientConfigError, ExternalServiceError
+from app.core.library_facts import collect_library_titles, load_tmdb_facts
+from app.core.models import LibraryMedia, ListImpression, PlaybackSession, StremioCatalogItem, SuggestedMedia
+from app.core.v041_contract import v041_title_key
+from app.core.viewing_merge import (
+    _LibraryIndex,
+    _jellyfin_ready,
+    _library_rows,
+    build_blocked_title_keys,
+    build_library_access,
+    build_merged_viewing,
+    build_recipe_input,
+)
+from app.core import viewing_record
+
+logger = logging.getLogger("vanguarr.v041_lists")
+
+ENGINE = "v041_lists"
+ENGINE_LABEL = "V-041 Lists"
+SCORING_VERSION = "v041_recipe"
+STREMIO_TYPE_BY_MEDIA = {"movie": "movie", "tv": "series"}
+
+
+def _settings_of(service: Any) -> Any:
+    settings = service.settings
+    if hasattr(settings, "snapshot"):
+        return settings.snapshot()
+    return settings
+
+
+def _scoring_version(settings: Any) -> str:
+    return str(getattr(settings, "scoring_version", "baseline") or "baseline").strip().lower()
+
+
+def _default_scorer() -> Callable[..., dict[str, Any]] | None:
+    """The V-041 recipe scorer lands with the scoring branch; absent it, the path skips."""
+    try:
+        from app.core import v041_scoring
+    except Exception:  # noqa: BLE001 - the recipe module is optional on a data-only branch
+        return None
+    scorer = getattr(v041_scoring, "score_recipe", None)
+    return scorer if callable(scorer) else None
+
+
+def _json_list(value: Any) -> list[str]:
+    try:
+        items = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        items = []
+    if not isinstance(items, list):
+        return []
+    return [str(item).strip() for item in items if str(item or "").strip()]
+
+
+def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
+    """Whether the V-041 first fill is complete (facts for every library title, item details).
+
+    Lists must not switch to the recipe while either side is still filling: until item details
+    arrive episodes cannot be tied to their show, and until TMDb facts arrive the recipe has
+    only genres and overviews to work with.
+    """
+    from app.core import library_facts, viewing_record
+
+    facts_pending = library_facts.count_pending_facts(service, now=now)
+    details_pending = viewing_record.count_pending_item_details(service)
+    import_pending = viewing_record.import_pending(service)
+    return {
+        "facts_pending": facts_pending,
+        "details_pending": details_pending,
+        "import_pending": import_pending,
+        "complete": facts_pending == 0 and details_pending == 0 and not import_pending,
+    }
+
+
+def kickoff_fill_if_pending(service: Any, runner: Any) -> list[str]:
+    """Start the first-fill background passes after an upgrade when their sources are usable."""
+    settings = _settings_of(service)
+    fill = fill_status(service)
+    launched: list[str] = []
+    tmdb_enabled = False
+    try:
+        tmdb_enabled = bool(getattr(getattr(service, "tmdb", None), "enabled", False))
+    except Exception:  # noqa: BLE001 - a broken TMDb settings object must not break startup
+        tmdb_enabled = False
+    if fill["facts_pending"] and tmdb_enabled:
+        started, _message = runner.launch_library_facts(source="upgrade")
+        if started:
+            launched.append("library_facts")
+    if (fill["details_pending"] or fill["import_pending"]) and _jellyfin_ready(settings):
+        started, _message = runner.launch_viewing_record(source="upgrade")
+        if started:
+            launched.append("viewing_record")
+    if launched:
+        logger.info("V-041 first fill kicked off: %s (fill=%s)", ", ".join(launched), fill)
+    return launched
+
+
+async def _usernames(service: Any, merged: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+    """Jellyfin user names -> ids, unioned with users that have viewing events."""
+    names: dict[str, str] = {}
+    settings = _settings_of(service)
+    if str(getattr(settings, "normalized_media_server_provider", "jellyfin")) == "jellyfin":
+        try:
+            client = service._jellyfin_client()
+            for entry in await client.list_users():
+                if isinstance(entry, dict) and str(entry.get("Name") or "").strip():
+                    names[str(entry["Name"]).strip()] = str(entry.get("Id") or "").strip()
+        except (ClientConfigError, ExternalServiceError):
+            pass
+    for name in (merged.get("users") or {}).keys():
+        names.setdefault(str(name), "")
+    return sorted(names), names
+
+
+def _library_entry_map(service: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    with service.session_scope() as session:
+        titles = collect_library_titles(session)
+    return titles, {entry["title_key"]: entry for entry in titles}
+
+
+def _title_row(candidate: dict[str, Any], entry: dict[str, Any] | None) -> dict[str, Any]:
+    entry = entry or {}
+    return {
+        "title": str(candidate.get("title") or entry.get("title") or "").strip(),
+        "media_type": str(candidate.get("media_type") or entry.get("media_type") or "").strip(),
+        "overview": str(entry.get("overview") or "").strip(),
+        "year": entry.get("year"),
+        "tmdb_id": entry.get("tmdb_id"),
+        "tvdb_id": entry.get("tvdb_id"),
+        "imdb_id": entry.get("imdb_id"),
+        "genres": entry.get("genres") or [],
+    }
+
+
+async def refresh_v041_lists(
+    service: Any,
+    *,
+    trigger: str = "manual",
+    usernames: list[str] | None = None,
+    now: datetime | None = None,
+    scorer: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Rebuild the Suggested For You and Stremio snapshots with the V-041 recipe (no model calls)."""
+    settings = _settings_of(service)
+    if _scoring_version(settings) != SCORING_VERSION:
+        summary = "The V-041 recipe is not the active scoring version; lists were not refreshed."
+        return {"status": "skipped", "summary": summary}
+    score = scorer if scorer is not None else _default_scorer()
+    if score is None:
+        summary = "The V-041 recipe module is not available in this build; lists were not refreshed."
+        return {"status": "skipped", "summary": summary}
+    fill = fill_status(service, now=now)
+    if not fill["complete"]:
+        waiting_reasons: list[str] = []
+        if fill["facts_pending"]:
+            waiting_reasons.append(f"{fill['facts_pending']} library title(s) still need TMDb facts")
+        if fill["details_pending"]:
+            waiting_reasons.append(f"{fill['details_pending']} session(s) still need item details")
+        if fill["import_pending"]:
+            waiting_reasons.append("the Playback Reporting import is still catching up")
+        summary = (
+            "V-041 lists wait for the first fill to finish: "
+            + "; ".join(waiting_reasons)
+            + "; today's lists stay in place until the fill is complete."
+        )
+        logger.info("V-041 list refresh deferred: %s", summary)
+        return {"status": "waiting", "summary": summary, "fill": fill}
+
+    current = now or datetime.utcnow()
+    with service.session_scope() as session:
+        task = service._start_task(session, ENGINE)
+    task_id = task.id
+    detail: dict[str, Any] = {"trigger": trigger, "scoring_version": SCORING_VERSION}
+    summary = ""
+    status = "success"
+    try:
+        library_titles, library_by_key = _library_entry_map(service)
+        facts = load_tmdb_facts(service)
+        diagnostics: dict[str, Any] = {}
+        merged = await build_merged_viewing(service, now=current, diagnostics=diagnostics)
+        names, user_ids = await _usernames(service, merged)
+        if usernames:
+            wanted = {str(name) for name in usernames}
+            names = [name for name in names if name in wanted] or sorted(wanted)
+        access = await build_library_access(service, names, diagnostics=diagnostics)
+
+        per_type_limit = max(1, int(getattr(settings, "suggestions_limit", 20) or 20))
+        stremio_limit = max(1, int(getattr(settings, "stremio_catalog_limit", 40) or 40))
+        stremio_enabled = bool(getattr(settings, "stremio_catalog_enabled", False))
+        refreshed_users = 0
+        stored_total = 0
+        stremio_total = 0
+
+        service._update_task(
+            task_id,
+            status="running",
+            summary=f"Scoring {len(names)} profile(s) with the V-041 recipe.",
+            progress_current=0,
+            progress_total=len(names),
+            current_label="",
+            detail_payload=detail,
+        )
+
+        for index, name in enumerate(names):
+            blocked = build_blocked_title_keys(service, name, library_titles)
+            recipe_input = await build_recipe_input(
+                service,
+                name,
+                now=current,
+                merged=merged,
+                library_titles=library_titles,
+                tmdb_facts=facts,
+                allowed_title_keys=access.get(name),
+                blocked_title_keys=blocked,
+            )
+            result = score(recipe_input, username=name)
+            candidates = [item for item in (result.get("titles") or []) if isinstance(item, dict)]
+            stored = _store_suggested_snapshot(
+                service,
+                username=name,
+                jellyfin_user_id=user_ids.get(name, ""),
+                candidates=candidates,
+                library_by_key=library_by_key,
+                per_type_limit=per_type_limit,
+                now=current,
+            )
+            stored_total += stored
+            if stremio_enabled:
+                stremio_total += _store_stremio_snapshot(
+                    service,
+                    username=name,
+                    candidates=candidates,
+                    library_by_key=library_by_key,
+                    limit=stremio_limit,
+                    now=current,
+                )
+            refreshed_users += 1
+            service._update_task(
+                task_id,
+                status="running",
+                progress_current=index + 1,
+                progress_total=len(names),
+                current_label=name[:120],
+                summary=f"Refreshed {refreshed_users} profile(s); {stored_total} suggestion row(s).",
+                detail_payload=detail,
+            )
+
+        detail.update(
+            {
+                "users": refreshed_users,
+                "suggested_rows": stored_total,
+                "stremio_rows": stremio_total,
+                "diagnostics": diagnostics,
+            }
+        )
+        summary = (
+            f"V-041 lists refreshed for {refreshed_users} profile(s): {stored_total} suggestion row(s)"
+            + (f", {stremio_total} Stremio row(s)" if stremio_enabled else "")
+            + " (no model calls)."
+        )
+        service._update_task(
+            task_id,
+            status="success",
+            summary=summary,
+            progress_current=refreshed_users,
+            progress_total=len(names),
+            current_label="",
+            detail_payload=detail,
+            finished=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - the task row must record the failure
+        summary = f"V-041 list refresh failed: {str(exc)[:300]}"
+        logger.exception("V-041 list refresh failed")
+        service._update_task(
+            task_id,
+            status="failed",
+            summary=summary,
+            current_label="",
+            detail_payload=detail,
+            finished=True,
+        )
+        raise
+    return {"status": status, "summary": summary, "detail": detail}
+
+
+def _store_suggested_snapshot(
+    service: Any,
+    *,
+    username: str,
+    jellyfin_user_id: str,
+    candidates: list[dict[str, Any]],
+    library_by_key: dict[str, dict[str, Any]],
+    per_type_limit: int,
+    now: datetime,
+) -> int:
+    kept: dict[str, list[dict[str, Any]]] = {"movie": [], "tv": []}
+    for candidate in sorted(candidates, key=lambda item: (int(item.get("rank") or 0), str(item.get("title_key") or ""))):
+        media_type = str(candidate.get("media_type") or "").strip().lower()
+        if media_type not in kept:
+            continue
+        if len(kept[media_type]) >= per_type_limit:
+            continue
+        kept[media_type].append(candidate)
+
+    rows: list[SuggestedMedia] = []
+    impression_entries: list[dict[str, Any]] = []
+    for media_type in ("movie", "tv"):
+        for position, candidate in enumerate(kept[media_type], start=1):
+            title_key = str(candidate.get("title_key") or "")
+            entry = library_by_key.get(title_key) or {}
+            row = _title_row(candidate, entry)
+            reasons = [str(reason) for reason in (candidate.get("reasons") or []) if str(reason).strip()]
+            rows.append(
+                SuggestedMedia(
+                    jellyfin_user_id=jellyfin_user_id,
+                    username=username,
+                    rank=position,
+                    media_type=media_type,
+                    title=row["title"] or "Unknown",
+                    overview=row["overview"],
+                    production_year=row["year"],
+                    score=float(candidate.get("score") or 0.0),
+                    reasoning="; ".join(reasons[:3]) or "Available in your library",
+                    state="available",
+                    tmdb_id=row["tmdb_id"],
+                    tvdb_id=row["tvdb_id"],
+                    imdb_id=row["imdb_id"],
+                    payload_json=json.dumps(
+                        {
+                            "title_key": title_key,
+                            "scoring_version": SCORING_VERSION,
+                            "recipe": candidate,
+                        },
+                        ensure_ascii=True,
+                    ),
+                )
+            )
+            impression_entries.append(
+                {
+                    "media_type": media_type,
+                    "title": row["title"] or "Unknown",
+                    "tmdb_id": row["tmdb_id"],
+                    "imdb_id": row["imdb_id"] or "",
+                    "rank": position,
+                }
+            )
+    with service.session_scope() as session:
+        session.execute(delete(SuggestedMedia).where(SuggestedMedia.username == username))
+        session.add_all(rows)
+        session.commit()
+    if impression_entries:
+        try:
+            for media_type in ("movie", "tv"):
+                entries = [entry for entry in impression_entries if entry["media_type"] == media_type]
+                if entries:
+                    viewing_record.record_list_impressions(
+                        service,
+                        username,
+                        f"suggested_{'movies' if media_type == 'movie' else 'shows'}",
+                        entries,
+                        shown_at=now,
+                        scoring_version=SCORING_VERSION,
+                    )
+        except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
+            logger.exception("Could not record V-041 suggestion impressions for %s", username)
+    return len(rows)
+
+
+def _store_stremio_snapshot(
+    service: Any,
+    *,
+    username: str,
+    candidates: list[dict[str, Any]],
+    library_by_key: dict[str, dict[str, Any]],
+    limit: int,
+    now: datetime,
+) -> int:
+    rows: list[StremioCatalogItem] = []
+    seen: set[tuple[str, str]] = set()
+    for candidate in sorted(candidates, key=lambda item: (int(item.get("rank") or 0), str(item.get("title_key") or ""))):
+        if len(rows) >= limit:
+            break
+        title_key = str(candidate.get("title_key") or "")
+        entry = library_by_key.get(title_key) or {}
+        # Stremio/Gelato catalogs only list titles that can be streamed: on-demand library rows.
+        if not entry.get("on_demand"):
+            continue
+        imdb_id = str(entry.get("imdb_id") or "").strip()
+        media_type = str(candidate.get("media_type") or "").strip().lower()
+        stremio_type = STREMIO_TYPE_BY_MEDIA.get(media_type)
+        title = str(candidate.get("title") or entry.get("title") or "").strip()
+        if not imdb_id or not stremio_type or not title:
+            continue
+        if (stremio_type, imdb_id) in seen:
+            continue
+        seen.add((stremio_type, imdb_id))
+        genres = [str(genre) for genre in (entry.get("genres") or []) if str(genre).strip()]
+        rows.append(
+            StremioCatalogItem(
+                created_at=now,
+                updated_at=now,
+                username=username,
+                rank=len(rows) + 1,
+                stremio_type=stremio_type,
+                media_type=media_type,
+                imdb_id=imdb_id,
+                tmdb_id=entry.get("tmdb_id"),
+                title=title,
+                overview=str(entry.get("overview") or "").strip(),
+                year=entry.get("year"),
+                rating=None,
+                confidence=float(candidate.get("score") or 0.0),
+                poster_url="",
+                genres=",".join(genres[:6]),
+                sources="v041_recipe",
+                payload_json=json.dumps(
+                    {"title_key": title_key, "scoring_version": SCORING_VERSION, "rank": candidate.get("rank")},
+                    ensure_ascii=True,
+                ),
+            )
+        )
+    with service.session_scope() as session:
+        session.execute(delete(StremioCatalogItem).where(StremioCatalogItem.username == username))
+        session.add_all(rows)
+        session.commit()
+    if rows:
+        try:
+            viewing_record.record_stremio_impressions(
+                service, username, rows, scoring_version=SCORING_VERSION
+            )
+        except Exception:  # noqa: BLE001 - impression recording must never break a list rebuild
+            logger.exception("Could not record V-041 Stremio impressions for %s", username)
+    return len(rows)
+
+
+def _v041_key_for_impression(impression: ListImpression) -> str:
+    """Map a part-1 impression key (tmdb:<id> / name:<type>:<slug>) to a V-041 title key."""
+    key = str(impression.title_key or "")
+    media_type = str(impression.media_type or "").strip().lower() or "movie"
+    if key.startswith("tmdb:"):
+        return v041_title_key(media_type, key.split(":", 1)[1], None)
+    if key.startswith("name:"):
+        parts = key.split(":", 2)
+        slug = parts[2] if len(parts) == 3 else ""
+        return f"{media_type}:slug:{slug}"
+    return key
+
+
+def build_list_feedback(service: Any) -> dict[str, Any]:
+    """How many started titles had been on a shown list before (real use feedback)."""
+    with service.session_scope() as session:
+        library = _LibraryIndex(_library_rows(session))
+        rows = list(
+            session.scalars(
+                select(PlaybackSession).where(
+                    PlaybackSession.kind.in_(("movie", "episode")),
+                    PlaybackSession.is_invalid.is_(False),
+                    PlaybackSession.is_tiny.is_(False),
+                    PlaybackSession.is_autoplay.is_(False),
+                )
+            )
+        )
+        impressions = list(session.scalars(select(ListImpression)))
+
+    started: set[tuple[str, str]] = set()
+    for row in rows:
+        person = str(row.username or "").strip()
+        if not person:
+            continue
+        if row.kind == "episode":
+            title_key = library.episode_title_key(row.series_id, row.series_name)
+            if title_key is None:
+                # Unresolved episode: never count it as its own started title.
+                continue
+        else:
+            title_key = library.title_key("movie", row.item_id, row.title)
+        started.add((person, title_key))
+
+    by_version: dict[str, int] = {}
+    for impression in impressions:
+        version = str(getattr(impression, "scoring_version", "") or "") or "unknown"
+        by_version[version] = by_version.get(version, 0) + 1
+    shown_before_start = {
+        (impression.username, _v041_key_for_impression(impression))
+        for impression in impressions
+        if impression.played_at is not None
+    }
+    started_after_shown = len(started & shown_before_start)
+    live_events = sum(
+        1
+        for impression in impressions
+        if impression.played_at is not None
+        and (impression.username, _v041_key_for_impression(impression)) in started
+    )
+    total = len(started)
+    return {
+        "started_titles": total,
+        "started_after_list": started_after_shown,
+        "share_after_list": round(started_after_shown / total, 3) if total else None,
+        "impressions": len(impressions),
+        "impressions_played": live_events,
+        "by_scoring_version": by_version,
+    }
+
+
+def build_snapshot(service: Any) -> dict[str, Any]:
+    settings = _settings_of(service)
+    scoring_version = _scoring_version(settings)
+    return {
+        "scoring_version": scoring_version,
+        "active": scoring_version == SCORING_VERSION,
+        "recipe_available": _default_scorer() is not None,
+        "fill": fill_status(service),
+        "list_feedback": build_list_feedback(service),
+        "task": service.get_task_snapshot(ENGINE),
+    }
+
+
+__all__ = [
+    "ENGINE",
+    "SCORING_VERSION",
+    "build_list_feedback",
+    "build_snapshot",
+    "fill_status",
+    "kickoff_fill_if_pending",
+    "refresh_v041_lists",
+    "v041_title_key",
+]

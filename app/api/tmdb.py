@@ -133,6 +133,50 @@ class TMDbClient(BaseAPIClient):
         self._imdb_cache[key] = imdb_id
         return imdb_id
 
+    async def get_facts_payload(self, media_type: str, tmdb_id: int) -> dict[str, Any]:
+        """Raw TMDb payload for V-041 facts: keywords, credits and recommendations."""
+        settings = self._refresh_connection()
+        if not self.enabled:
+            return {}
+        append_parts = {
+            "movie": "keywords,credits,recommendations,release_dates",
+            "tv": "keywords,aggregate_credits,recommendations,content_ratings",
+        }.get(media_type)
+        if not append_parts:
+            return {}
+        params = self._auth_params()
+        params["language"] = settings.tmdb_language
+        params["append_to_response"] = append_parts
+        payload = await self._request("GET", f"/{media_type}/{int(tmdb_id)}", params=params)
+        return payload if isinstance(payload, dict) else {}
+
+    async def find_tmdb_id_by_imdb(self, imdb_id: str, media_type: str) -> int | None:
+        """Resolve an IMDb id (tt...) to a same-type TMDb id through TMDb's /find endpoint."""
+        self._refresh_connection()
+        if not self.enabled:
+            return None
+        if media_type not in {"movie", "tv"}:
+            return None
+        cleaned = str(imdb_id or "").strip().lower()
+        if not cleaned.startswith("tt"):
+            return None
+        params = self._auth_params()
+        params["external_source"] = "imdb_id"
+        payload = await self._request("GET", f"/find/{cleaned}", params=params)
+        if not isinstance(payload, dict):
+            return None
+        results = payload.get("movie_results" if media_type == "movie" else "tv_results") or []
+        for item in results if isinstance(results, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                candidate = int(item.get("id") or 0)
+            except (TypeError, ValueError):
+                candidate = 0
+            if candidate > 0:
+                return candidate
+        return None
+
     def _normalize_details(self, media_type: str, payload: Any) -> dict[str, Any]:
         item = payload if isinstance(payload, dict) else {}
         keywords = self._extract_keywords(item.get("keywords"))

@@ -16,6 +16,12 @@ DATA_DIR = BASE_DIR / "data"
 DEFAULT_PROFILES_DIR = DATA_DIR / "profiles"
 DEFAULT_LOGS_DIR = DATA_DIR / "logs"
 DEFAULT_LOG_FILE = DEFAULT_LOGS_DIR / "vanguarr.log"
+PRODUCTION_SCORING_VERSIONS = ("baseline", "v040_movies_part3", "v041_recipe")
+SCORING_VERSION_OPTIONS = (
+    ("baseline", "Baseline (current production scoring)"),
+    ("v040_movies_part3", "V-040 part 3 for movies, current scoring for shows"),
+    ("v041_recipe", "V-041 RECIPE (movies and shows apart, equal-weight signals)"),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +108,7 @@ class Settings(BaseSettings):
     log_file: Path = DEFAULT_LOG_FILE
     log_level: str = "INFO"
     global_exclusions: str = "No Horror,No Reality TV"
+    scoring_version: str = "baseline"
     request_threshold: float = 0.72
     decision_ai_weight_percent: int = 25
     scheduler_enabled: bool = True
@@ -114,7 +121,8 @@ class Settings(BaseSettings):
     heart_request_poll_cron: str = "*/5 * * * *"
     health_cache_seconds: int = 30
     profile_history_limit: int = 40
-    profile_use_full_history: bool = False
+    profile_use_full_history: bool = True
+    profile_history_half_life_days: int = 90
     profile_recent_signal_weight_percent: int = 75
     profile_architect_max_output_tokens: int = 384
     profile_architect_top_titles_limit: int = 8
@@ -141,6 +149,12 @@ class Settings(BaseSettings):
     stremio_catalog_limit: int = 40
     stremio_catalog_min_score: float = 0.0
     stremio_catalog_cron: str = "30 5 * * *"
+    viewing_record_enabled: bool = True
+    viewing_record_cron: str = "*/5 * * * *"
+    viewing_record_retention_days: int = 730
+    library_facts_enabled: bool = True
+    library_facts_cron: str = "45 2 * * *"
+    v041_list_refresh_cron: str = "0 6 * * *"
 
     media_server_provider: str = "jellyfin"
     on_demand_libraries: str = ""
@@ -203,6 +217,17 @@ class Settings(BaseSettings):
             raise ValueError("AI decision weight must be between 0 and 100.")
         return numeric
 
+    @field_validator("scoring_version", mode="before")
+    @classmethod
+    def validate_scoring_version(cls, value: object) -> object:
+        cleaned = str(value or "baseline").strip().lower()
+        if not cleaned:
+            return "baseline"
+        if cleaned not in PRODUCTION_SCORING_VERSIONS:
+            choices = ", ".join(PRODUCTION_SCORING_VERSIONS)
+            raise ValueError(f"Scoring version must be one of: {choices}.")
+        return cleaned
+
     @field_validator("profile_recent_signal_weight_percent", mode="before")
     @classmethod
     def validate_profile_recent_signal_weight_percent(cls, value: object) -> object:
@@ -211,6 +236,16 @@ class Settings(BaseSettings):
         numeric = int(value)
         if not 0 <= numeric <= 200:
             raise ValueError("Recent momentum weight must be between 0 and 200.")
+        return numeric
+
+    @field_validator("profile_history_half_life_days", mode="before")
+    @classmethod
+    def validate_profile_history_half_life_days(cls, value: object) -> object:
+        if value in ("", None):
+            return 90
+        numeric = int(value)
+        if not 1 <= numeric <= 3650:
+            raise ValueError("History half-life must be between 1 and 3650 days.")
         return numeric
 
     @field_validator("suggestion_ai_threshold", mode="before")
@@ -278,11 +313,22 @@ class Settings(BaseSettings):
             raise ValueError(f"Media server provider must be one of: {', '.join(sorted(valid))}.")
         return provider
 
-    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron")
+    @field_validator("profile_cron", "decision_cron", "library_sync_cron", "request_status_sync_cron", "stremio_catalog_cron", "heart_request_poll_cron", "viewing_record_cron", "library_facts_cron", "v041_list_refresh_cron")
     @classmethod
     def validate_cron_expression(cls, value: str) -> str:
         CronTrigger.from_crontab(value)
         return value
+
+    @field_validator("viewing_record_retention_days")
+    @classmethod
+    def validate_viewing_record_retention_days(cls, value: object) -> int:
+        try:
+            days = int(value)
+        except (TypeError, ValueError):
+            return 730
+        if days <= 0:
+            return 0
+        return max(30, days)
 
     @field_validator(
         "jellyfin_base_url",
@@ -668,6 +714,18 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         placeholder="*/5 * * * *",
     ),
     SettingFieldDefinition(
+        key="scoring_version",
+        label="Scoring Version",
+        group="Tuning",
+        description=(
+            "Choose the production ranking variant. Baseline keeps today's scoring for every media type. "
+            "V-040 part 3 ranks movies from the candidate sources with equal weights and keeps today's "
+            "scoring for shows."
+        ),
+        input_type="select",
+        choices=SCORING_VERSION_OPTIONS,
+    ),
+    SettingFieldDefinition(
         key="global_exclusions",
         label="Global Exclusions",
         group="Tuning",
@@ -711,7 +769,17 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         key="profile_history_limit",
         label="Profile History Limit",
         group="Tuning",
-        description="How many playback events are used per user when full-history mode is off.",
+        description="How many recently watched titles are used per user when full-history mode is off.",
+        input_type="number",
+    ),
+    SettingFieldDefinition(
+        key="profile_history_half_life_days",
+        label="History Decay Half-Life (Days)",
+        group="Tuning",
+        description=(
+            "Half-life in days for weighting watched titles when the history-decay profile is active. "
+            "Default 90 days."
+        ),
         input_type="number",
     ),
     SettingFieldDefinition(
@@ -913,6 +981,79 @@ DB_MANAGED_SETTING_FIELDS: tuple[SettingFieldDefinition, ...] = (
         label="Stremio Catalog Refresh Schedule",
         group="Scheduling",
         description="Cron expression for rebuilding the Stremio/Gelato catalog snapshots.",
+    ),
+    SettingFieldDefinition(
+        key="viewing_record_enabled",
+        label="Viewing Record Enabled",
+        group="Viewing Record",
+        description=(
+            "Keep a local viewing record: playback sessions per person and title with minutes, "
+            "finished share, episodes per sitting, rewatches, dropped or paused titles, usual hours, "
+            "weekday and weekend use, and devices. Imports the Playback Reporting plugin history when "
+            "that plugin is installed (read over its HTTP API, never from Jellyfin's database files) "
+            "and otherwise records sessions from Jellyfin's active sessions itself. Raw rows stay in "
+            "Vanguarr's own database."
+        ),
+        input_type="checkbox",
+    ),
+    SettingFieldDefinition(
+        key="viewing_record_retention_days",
+        label="Viewing Record Retention Days",
+        group="Viewing Record",
+        description=(
+            "How many days of raw playback rows to keep locally. 0 keeps every row forever; "
+            "anything else is at least 30 days. Stats only cover the rows still kept."
+        ),
+        input_type="number",
+        min_value="0",
+        step="30",
+    ),
+    SettingFieldDefinition(
+        key="viewing_record_cron",
+        label="Viewing Record Schedule",
+        group="Scheduling",
+        description=(
+            "Cron expression for the viewing-record sync: plugin history import when the Playback "
+            "Reporting plugin is installed, active-session recording otherwise, and the retention purge."
+        ),
+        placeholder="*/5 * * * *",
+    ),
+    SettingFieldDefinition(
+        key="library_facts_enabled",
+        label="Library Facts Enabled",
+        group="Library Facts",
+        description=(
+            "Fetch TMDb facts for every library title in the background: keywords, credits "
+            "(top 8 cast, directors, writers, creators), the collection/franchise and TMDb "
+            "recommendation lists, plus IMDb-only titles resolved through TMDb. Facts are cached "
+            "locally (never committed or bundled) and refreshed every 180 days, following TMDb's "
+            "caching terms. Without TMDb credentials nothing is fetched and scoring falls back to "
+            "library genres and overviews."
+        ),
+        input_type="checkbox",
+    ),
+    SettingFieldDefinition(
+        key="library_facts_cron",
+        label="Library Facts Schedule",
+        group="Scheduling",
+        description=(
+            "Cron expression for the background library-facts refresh. Each run fetches only "
+            "titles whose facts are missing, stale (older than 180 days) or previously failed, "
+            "a bounded number per run."
+        ),
+        placeholder="45 2 * * *",
+    ),
+    SettingFieldDefinition(
+        key="v041_list_refresh_cron",
+        label="V-041 List Refresh Schedule",
+        group="Scheduling",
+        description=(
+            "Daily schedule for the fast V-041 list refresh (only registered while Scoring Version "
+            "is the V-041 recipe). It rebuilds each person's Suggested For You and Stremio "
+            "snapshots from the merged viewing record, library titles and cached TMDb facts, with "
+            "no model calls; lists also refresh shortly after someone finishes something."
+        ),
+        placeholder="0 6 * * *",
     ),
     SettingFieldDefinition(
         key="llm_temperature",

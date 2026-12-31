@@ -86,16 +86,23 @@ All of these are runtime settings managed from `/settings` (a missing row is see
 | `REQUEST_STATUS_SYNC_CRON` | `15 * * * *` | Request-status sync schedule |
 | `STREMIO_CATALOG_CRON` | `30 5 * * *` | Rebuilds the Stremio/Gelato catalog snapshots |
 | `HEART_REQUEST_POLL_CRON` | `*/5 * * * *` | Heart-to-Seer poll. Only profiles with a heart request mode other than Off are checked, one favourites query per such profile per poll. Set `*/15 * * * *` for a quieter poll; the 10-minute wait before a request still applies |
+| `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync: Playback Reporting import or active-session recording, then the retention purge |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Background TMDb library-facts refresh (runs to completion for all due titles) |
+| `V041_LIST_REFRESH_CRON` | `0 6 * * *` | Daily V-041 fast list refresh (registered only while `SCORING_VERSION` is `v041_recipe`; no model calls) |
+
+`VIEWING_RECORD_ENABLED` (default `true`) and `VIEWING_RECORD_RETENTION_DAYS` (default `730`, `0` keeps every row) are described in [Viewing Record](#viewing-record) below.
 
 ### Decision And Suggestion Tuning
 
 | Variable | Default | What it controls |
 | --- | --- | --- |
 | `GLOBAL_EXCLUSIONS` | `No Horror,No Reality TV` | Global guardrails applied to every decision |
+| `SCORING_VERSION` | `baseline` | Production ranking variant: `baseline` keeps today's scoring for every media type; `v040_movies_part3` ranks movies from the six V-040 candidate sources with equal weights and keeps today's scoring for shows; `v041_recipe` selects the V-041 equal-weight six-signal recipe for movies and shows ranked apart (default unchanged until switched). |
 | `REQUEST_THRESHOLD` | `0.72` | Minimum hybrid confidence required to request |
 | `DECISION_AI_WEIGHT_PERCENT` | `25` | How much the final decision leans on the LLM: 0 is all code, 100 is all AI |
-| `PROFILE_USE_FULL_HISTORY` | `false` | Ignore `PROFILE_HISTORY_LIMIT` and use all available playback history |
-| `PROFILE_HISTORY_LIMIT` | `40` | Playback items per user when full-history mode is off |
+| `PROFILE_USE_FULL_HISTORY` | `true` | Fetch all available playback history for profile rebuilds, decision runs and suggestions |
+| `PROFILE_HISTORY_LIMIT` | `40` | Recently watched titles considered per user when full-history mode is off |
+| `PROFILE_HISTORY_HALF_LIFE_DAYS` | `90` | Half-life in days for the history time-decay profile variant |
 | `PROFILE_RECENT_SIGNAL_WEIGHT_PERCENT` | `75` | Weight of recent momentum against long-term history (0-200) |
 | `PROFILE_ARCHITECT_MAX_OUTPUT_TOKENS` | `384` | Output cap for profile prompts |
 | `PROFILE_ARCHITECT_TOP_TITLES_LIMIT` | `8` | Top titles kept in a profile |
@@ -158,6 +165,162 @@ Heart to Seer turns a profile's hearts on on-demand (streamed) titles into Seer 
 * At most one submission per profile and title. Failed submissions retry up to 3 attempts with a 15-minute backoff.
 * Every submission, skip, cancellation and failure writes a War Room row with engine `Heart to Seer` and source `heart`.
 * The request carries that person's Seer user only when the profile names one (sent as Seer's `X-Api-User` header). Vanguarr does not set Radarr or Sonarr tags.
+
+## Viewing Record
+
+The viewing record keeps a local copy of what each person watched, so the profile can use more
+than the last-history list Jellyfin returns.
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
+| `VIEWING_RECORD_ENABLED` | `true` | Enables the viewing-record sync job |
+| `VIEWING_RECORD_CRON` | `*/5 * * * *` | Viewing-record sync schedule |
+| `VIEWING_RECORD_RETENTION_DAYS` | `730` | Days of raw playback rows to keep; `0` keeps every row, anything else is at least `30` |
+
+Session sources, in order:
+
+* **Playback Reporting plugin (preferred).** When the Jellyfin Playback Reporting plugin is
+  installed, Vanguarr reads its history over the plugin's admin HTTP API
+  (`POST /user_usage_stats/submit_custom_query`, a read-only `SELECT` over the plugin's
+  `PlaybackActivity` table) and keeps a row cursor so each sync only imports new sessions.
+  Jellyfin's database files are never opened. The request shape and response fields (`colums`,
+  `results`, `message`) come from the plugin source
+  (`Jellyfin.Plugin.PlaybackReporting/Api/PlaybackReportingActivityController.cs`).
+* **Jellyfin active sessions (fallback).** Without the plugin, each sync polls Jellyfin's
+  `/Sessions` feed and accumulates play position into sessions of its own (`source = vanguarr`),
+  closing a session when the device stops playing the item.
+
+Rows are cleaned on the way in: negative or zero durations are marked invalid, live TV
+(`TvChannel` and related item types) is kept as a separate `live_tv` kind, sessions under 60
+seconds are marked tiny, and an episode that starts within two minutes of the previous episode
+of the same series is marked autoplay. Timestamps from the plugin are server-local and are read
+in Vanguarr's `TIMEZONE`, then stored in UTC.
+
+Per title and person the viewing record reports first and last watched, minutes, share finished
+(runtime from Jellyfin item details), episodes per sitting (a sitting ends after a three-hour
+gap), rewatches, finished / paused / dropped status (a partial watch is paused for 30 days, then
+dropped), usual hours, weekday vs weekend use, and devices. Raw rows live in Vanguarr's own
+SQLite database (`playback_sessions`) and expire after the retention window.
+
+Suggestion and Stremio list snapshots also record what they showed (`list_impressions`): first
+and last shown, times shown, best rank, and the first play after the showing, matched by TMDb id
+or title. That feedback is recorded from the first sync because it cannot be rebuilt later.
+
+Manual control: `POST /api/settings/viewing-record/run` starts a sync and
+`GET /api/settings/viewing-record/status` returns the snapshot counts and last run.
+
+## Library Facts
+
+V-041 scoring needs per-title TMDb facts for the whole library. A background job fetches and
+caches them in Vanguarr's local SQLite database (`library_facts`), in the consumed-data contract
+shape (`.fleet/briefs/V-041-interface.md` section 4): keywords (up to 12), genres, top 8 cast,
+directors, writers, creators, collection/franchise, TMDb recommendation lists (ordered same-type
+TMDb ids, first page, up to 20), vote count, vote average, overview, and the title's TMDb age
+certifications (movies from `release_dates`, shows from `content_ratings`; a country-code ->
+rating map such as `{"US": "R", "DE": "FSK 16"}`).
+
+| Variable | Default | What it controls |
+| --- | --- | --- |
+| `LIBRARY_FACTS_ENABLED` | `true` | Enables the background library-facts job |
+| `LIBRARY_FACTS_CRON` | `45 2 * * *` | Library-facts refresh schedule |
+
+* Only due titles are fetched: titles with no facts, facts older than 180 days (TMDb's caching
+  limit), facts stored before certifications were requested (once), and failed titles while
+  attempts remain. A run fetches every due title to completion in one paced background pass
+  (0.1 s between titles) and saves after each title, so it is resumable if interrupted; after
+  the first fill, daily runs only see newly due titles. Three consecutive TMDb transport
+  failures pause the run instead of hammering TMDb.
+* Titles with only an IMDb id are resolved through TMDb `/find/{imdb_id}?external_source=imdb_id`
+  (first same-type result); the resolved TMDb id is written back to the library row so the title
+  key becomes `{media_type}:{tmdb_id}` everywhere. Unresolved titles are recorded as missing and
+  retried after 30 days.
+* Facts are cached locally only, never committed to the repository or bundled in the image, and
+  TMDb attribution applies (`This product uses the TMDb API but is not endorsed or certified by
+  TMDb.`). Without TMDb credentials nothing is fetched and scoring falls back to library genres
+  and overviews.
+* Manual control: `POST /api/settings/library-facts/run` starts a pass and
+  `GET /api/settings/library-facts/status` returns the counts (library titles, with facts,
+  missing, failed, due, without ids) and the last run.
+
+## Merged Viewing Record And Judge Export
+
+`app/core/viewing_merge.py` builds the V-041 merged viewing record (Playback Reporting sessions
+plus Jellyfin played history, deduplicated within 24 hours per user and item), the per-user
+library access set from Jellyfin's per-user item listing, the profile/global-exclusion blocks,
+and the recipe input for one person. `app/core/v041_export.py` writes the judge export for the
+offline replay:
+
+```bash
+python -m app.core.v041_export [--output PATH] [--no-history]
+```
+
+The default output is `<DATA_DIR>/v041-judge-export.json`; it stays local and is never committed
+or bundled. The shapes are fixed by `.fleet/briefs/V-041-interface.md`.
+
+## V-041 Fast List Refresh
+
+When `SCORING_VERSION` is `v041_recipe`, `app/core/v041_lists.py` rebuilds each person's
+Suggested For You snapshot and on-demand Stremio catalog from the merged viewing record, the
+library titles and the cached TMDb facts through the pure recipe - no model calls. It runs daily
+(`V041_LIST_REFRESH_CRON`) and right after a viewing-record sync sees someone finish a title
+(90% of the runtime). Every shown list is stored with its scoring version
+(`list_impressions.scoring_version`), and `GET /api/settings/v041-lists/status` returns the list
+feedback: how many started titles had been on a shown list before, plus the last run
+(`POST /api/settings/v041-lists/run` starts one). While the recipe version is not active the
+path does nothing.
+
+The first fill gates the switch: until every library title has its TMDb facts and every session
+has its Jellyfin item details (runtime and show), the refresh returns `waiting`, keeps today's
+lists in place and the settings page shows a "V-041 First Fill In Progress" note with the
+remaining counts. Item details backfill to completion in one paced background pass (batches of
+50, saved per batch), so upcoming episodes join their show instead of appearing as their own
+title; an episode whose show cannot be identified is never emitted as a title. Items Jellyfin
+no longer returns (deleted titles) are marked not-found (`runtime_seconds = 0`) in the same
+batch, so one vanished item cannot hold the first fill open. A Playback Reporting import that
+hit its per-run row cap (4,000 rows) also counts as pending: the fill keeps waiting, and the
+background runner starts the next viewing-record pass by itself until the import has caught up
+with the plugin's history.
+
+## Parental Limits For Limited Accounts
+
+An account with a Jellyfin parental limit must never be suggested a title above its limit, and
+never one whose rating is unknown. This applies to both scoring versions (today's lists and
+the V-041 recipe), the Stremio catalogs and the V-041 starter lists.
+
+* The limit comes from the account's Jellyfin user policy (`GET /Users` policy fields, falling
+  back to `GET /Users/{userId}`): `MaxParentalRating` (age score), `MaxParentalSubRating`
+  (sub score) and `BlockUnratedItems` (unrated item types; `Movie` / `Series` count as a
+  limit). Nothing is configured per household.
+* A title's rating is the library item's Jellyfin `OfficialRating` first, else the TMDb
+  certification stored with its facts - `US` first, then the server's country from Jellyfin's
+  `UICulture` region (`GET /System/Configuration`, e.g. `en-US` -> `US`).
+* Ratings map to ages through one table (Jellyfin's own US age numbers plus common foreign
+  systems; bare numbers are ages):
+
+  | System | Ratings -> age |
+  | --- | --- |
+  | US movie | G 0, PG 10, PG-13 13, R 17, NC-17 18 (Approved 0, X 18) |
+  | US TV | TV-Y 0, TV-Y7 7, TV-G 0, TV-PG 10, TV-14 14, TV-MA 18 |
+  | GB | U 0, 12/12A 12, 15 15, 18/R18 18 |
+  | DE | FSK 0 0, FSK 6 6, FSK 12 12, FSK 16 16, FSK 18 18 |
+  | FR | TP 0, -10 10, -12 12, -16 16, -18 18 |
+  | AU | G 0, PG 10, M/MA15+ 15, R18+/X18+ 18 |
+  | CA | G/E/C 0, C8 8, PG 10, 14A 14, 18A/R/A 18 |
+  | JP | G 0, PG12 12, R15+ 15, R18+ 18 |
+  | IT / ES / NL / SE / BR | T/APTA/AL/BTL/L 0, VM14 14, VM18 18, ages 6-19 as themselves |
+
+  `NR`, `Not Rated`, `Unrated`, `N/A`, `Unknown` and empty strings are not in the table: they
+  are "no usable rating".
+* Comparison mirrors Jellyfin's `BuildMaxParentalRatingFilter`: a rated title is within the
+  limit when its age is below the limit, or equal to it with a sub score (0 when unknown)
+  within the limit's sub score.
+* Fail closed: for an account with a limit, a title with no usable rating from either source
+  is never suggested (Jellyfin itself shows unrated items to limited accounts unless
+  `BlockUnratedItems` lists their type, so the per-user listing cannot be trusted for this).
+  A policy that cannot be read (user missing, request failed, malformed) gives that account
+  no titles at all. A limit carrying only a sub score cannot be compared and also allows
+  nothing.
+* Unlimited accounts (no score limit and no Movie/Series unrated block) are unaffected.
 
 ## Runtime Data Layout
 

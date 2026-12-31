@@ -246,3 +246,110 @@ def test_one_user_timeout_keeps_last_good_suggestion_list_and_is_named(tmp_path)
     assert result["status"] == "partial"
     assert "Failed users: bob" in result["summary"]
     assert any(error.startswith("bob:") for error in result["errors"])
+
+
+def test_history_title_limit_and_timeout_retry_both_survive_in_one_loop() -> None:
+    client = JellyfinClient(
+        Settings(
+            jellyfin_base_url="http://jellyfin.test",
+            jellyfin_api_key="test-token",
+            profile_use_full_history=False,
+            profile_history_limit=2,
+        )
+    )
+    calls: list[dict] = []
+
+    async def fake_request(method, path, params=None, timeout=None, **kwargs):
+        params = dict(params or {})
+        calls.append({"params": params, "timeout": timeout})
+        if params.get("ids"):
+            return {
+                "Items": [
+                    {
+                        "Id": params["ids"],
+                        "Name": f"Title {params['ids']}",
+                        "Genres": ["Drama"],
+                        "Overview": "Overview.",
+                    }
+                ]
+            }
+        if params.get("limit") == 200:
+            raise ExternalServiceError("Jellyfin request failed: ReadTimeout")
+        return {
+            "Items": [
+                {
+                    "Id": "ep-1",
+                    "SeriesId": "show-a",
+                    "SeriesName": "Show A",
+                    "Type": "Episode",
+                    "UserData": {"LastPlayedDate": "2026-01-03T00:00:00Z"},
+                },
+                {
+                    "Id": "ep-2",
+                    "SeriesId": "show-a",
+                    "SeriesName": "Show A",
+                    "Type": "Episode",
+                    "UserData": {"LastPlayedDate": "2026-01-02T00:00:00Z"},
+                },
+                {
+                    "Id": "movie-b",
+                    "Name": "Movie B",
+                    "Type": "Movie",
+                    "UserData": {"LastPlayedDate": "2026-01-01T00:00:00Z"},
+                },
+                {
+                    "Id": "movie-c",
+                    "Name": "Movie C",
+                    "Type": "Movie",
+                    "UserData": {"LastPlayedDate": "2025-12-31T00:00:00Z"},
+                },
+            ],
+            "TotalRecordCount": 4,
+        }
+
+    client._request = fake_request  # type: ignore[method-assign]
+    history = asyncio.run(client.get_playback_history("user-1"))
+
+    page_calls = [call for call in calls if not call["params"].get("ids")]
+    assert [(call["params"]["limit"], call["params"]["startIndex"]) for call in page_calls] == [
+        (200, 0),
+        (50, 0),
+    ]
+    assert all(call["timeout"] == 60.0 for call in page_calls)
+    assert [item["Id"] for item in history] == ["ep-1", "ep-2", "movie-b"]
+    assert all("Overview" in item for item in history)
+
+
+def test_history_title_limit_still_refuses_partial_history_after_timeout() -> None:
+    client = JellyfinClient(
+        Settings(
+            jellyfin_base_url="http://jellyfin.test",
+            jellyfin_api_key="test-token",
+            profile_use_full_history=False,
+            profile_history_limit=2,
+        )
+    )
+    calls: list[tuple[int, int]] = []
+
+    async def fake_request(method, path, params=None, timeout=None, **kwargs):
+        params = dict(params or {})
+        calls.append((int(params.get("startIndex") or 0), int(params.get("limit") or 0)))
+        if params.get("startIndex") == 0 and params.get("limit") == 200:
+            return {
+                "Items": [
+                    {
+                        "Id": "ep-1",
+                        "SeriesId": "show-a",
+                        "SeriesName": "Show A",
+                        "Type": "Episode",
+                    }
+                ],
+                "TotalRecordCount": 3,
+            }
+        raise ExternalServiceError("Jellyfin request failed: ReadTimeout")
+
+    client._request = fake_request  # type: ignore[method-assign]
+    with pytest.raises(ExternalServiceError, match="ReadTimeout"):
+        asyncio.run(client.get_playback_history("user-1"))
+    assert calls[0] == (0, 200)
+    assert calls[1:] == [(1, 200), (1, 50)]

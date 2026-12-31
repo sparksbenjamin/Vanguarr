@@ -1779,7 +1779,7 @@ def test_run_profile_architect_resolves_tv_seeds_before_tmdb_enrichment(tmp_path
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return [
@@ -1863,7 +1863,7 @@ def test_run_profile_architect_progress_matches_layered_rebuild_flow(tmp_path) -
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -2189,6 +2189,133 @@ def test_library_sync_no_change_run_writes_no_per_row_updates(tmp_path) -> None:
     assert rows["item-03"].last_seen_at == missing_seen
 
 
+def test_library_sync_upgrade_rewrites_stored_payloads_missing_datecreated_once(tmp_path) -> None:
+    """Upgraded database: rows written by an older release lack DateCreated in their stored payload."""
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'upgraded.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def fresh_item(item_id: str, title: str, tmdb: str, added: str) -> dict[str, Any]:
+        return {
+            "Id": item_id,
+            "Name": title,
+            "SortName": title,
+            "Type": "Movie",
+            "Overview": f"{title} overview.",
+            "Genres": ["Sci-Fi", "Drama"],
+            "CommunityRating": 8.1,
+            "ProviderIds": {"Tmdb": tmdb},
+            "PremiereDate": "2016-11-11T00:00:00.0000000Z",
+            "ProductionYear": 2016,
+            "DateCreated": added,
+            "Path": f"/media/movies/{title}.mkv",
+        }
+
+    def old_item(item: dict[str, Any]) -> dict[str, Any]:
+        # Pre-upgrade stored payload: the old fetch did not request DateCreated or Path.
+        return {key: value for key, value in item.items() if key not in {"DateCreated", "Path"}}
+
+    items = [
+        fresh_item("item-01", "Arrival", "329865", "2024-05-01T12:00:00.0000000Z"),
+        fresh_item("item-02", "Contact", "818", "2024-06-02T08:30:00.0000000Z"),
+    ]
+    fresh_payloads = [VanguarrService._library_item_to_sync_payload(item) for item in items]
+    assert all(payload is not None for payload in fresh_payloads)
+
+    # The upgraded table already holds both rows written by the previous release:
+    # - item-01's stored fingerprint equals the fresh fingerprint (content unchanged), so only
+    #   the "stored payload lacks a requested field" rule can rewrite it;
+    # - item-02 still carries the pre-upgrade fingerprint computed without the added date.
+    with session_factory() as session:
+        for item, payload in zip(items, fresh_payloads):
+            old_payload_json = json.dumps(old_item(item), ensure_ascii=True)
+            fingerprint = str(payload["content_fingerprint"])
+            if item["Id"] == "item-02":
+                legacy = dict(payload)
+                legacy["library_added_at"] = ""
+                fingerprint = VanguarrService._build_library_content_fingerprint(legacy)
+            session.add(
+                LibraryMedia(
+                    source_provider="jellyfin",
+                    media_server_id=item["Id"],
+                    media_type="movie",
+                    title=item["Name"],
+                    sort_title=item["Name"],
+                    overview=item["Overview"],
+                    production_year=2016,
+                    release_date=item["PremiereDate"],
+                    community_rating=8.1,
+                    genres_json=json.dumps(item["Genres"]),
+                    state="available",
+                    tmdb_id=int(item["ProviderIds"]["Tmdb"]),
+                    content_fingerprint=fingerprint,
+                    payload_json=old_payload_json,
+                )
+            )
+        session.commit()
+        stored = {row.media_server_id: row.payload_json for row in session.scalars(select(LibraryMedia))}
+    assert all("DateCreated" not in json.loads(payload) for payload in stored.values())
+
+    class FakeMediaServer:
+        async def list_users(self):
+            return []
+
+    class FakeJellyfinClient:
+        async def get_library_folders(self):
+            return []
+
+        async def get_library_items(self, parent_id=None):
+            return [dict(item) for item in items]
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        suggestions_enabled=False,
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=FakeMediaServer(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+    service._jellyfin_client = lambda: FakeJellyfinClient()  # type: ignore[method-assign]
+
+    upgraded = asyncio.run(service.run_library_sync())
+    assert upgraded["status"] == "success"
+    assert upgraded["added"] == 0
+    assert upgraded["updated"] == 2
+    assert upgraded["unchanged"] == 0
+    assert upgraded["material_changes"] == 2
+
+    with session_factory() as session:
+        rows = {row.media_server_id: row for row in session.scalars(select(LibraryMedia))}
+    assert json.loads(rows["item-01"].payload_json)["DateCreated"] == "2024-05-01T12:00:00.0000000Z"
+    assert json.loads(rows["item-02"].payload_json)["DateCreated"] == "2024-06-02T08:30:00.0000000Z"
+
+    # The V-041 library record now carries the added dates the replay needs.
+    from app.core.library_facts import collect_library_titles
+
+    with session_factory() as session:
+        titles = {entry["title_key"]: entry for entry in collect_library_titles(session)}
+    assert titles["movie:329865"]["library_added_at"] == "2024-05-01T12:00:00Z"
+    assert titles["movie:818"]["library_added_at"] == "2024-06-02T08:30:00Z"
+
+    # Once: the next sync is a no-change run again.
+    second = asyncio.run(service.run_library_sync())
+    assert second["status"] == "success"
+    assert second["indexed"] == 2
+    assert second["updated"] == 0
+    assert second["unchanged"] == 2
+    assert second["material_changes"] == 0
+
+
 def test_suggestion_ai_cache_reuses_existing_llm_vote(tmp_path) -> None:
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
     session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -2307,7 +2434,7 @@ def test_run_decision_engine_does_not_mark_noop_tv_request_as_requested(tmp_path
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -2413,7 +2540,7 @@ def test_run_decision_engine_tracks_existing_seer_request_without_recreating_it(
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -2518,7 +2645,7 @@ def test_run_decision_engine_only_processes_enabled_profiles(tmp_path) -> None:
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
             return [
-                {"Id": "user-1", "Name": "alice"},
+                {"Id": "user-1", "Name": "alice", "Policy": {}},
                 {"Id": "user-2", "Name": "bob"},
             ]
 
@@ -2705,7 +2832,7 @@ def test_prepare_decision_candidates_skips_global_requests_and_exact_favorites(t
 
     prepared = asyncio.run(
         service._prepare_decision_candidates_for_user(
-            {"Id": "user-1", "Name": "alice"},
+            {"Id": "user-1", "Name": "alice", "Policy": {}},
             shortlist_limit=5,
         )
     )
@@ -2733,7 +2860,7 @@ def test_build_backtest_report_replays_watch_history_hits(tmp_path) -> None:
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict[str, str]]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict]:
             assert user_id == "user-1"
@@ -2911,7 +3038,7 @@ def test_run_profile_architect_writes_operation_log(tmp_path) -> None:
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return []
@@ -3267,7 +3394,7 @@ def test_preview_decision_candidates_returns_review_cards(tmp_path) -> None:
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict]:
-            return [{"Id": "user-1", "Name": "alice"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}]
 
         async def get_playback_history(self, user_id: str, limit: int) -> list[dict]:
             return [
@@ -3683,7 +3810,7 @@ def test_all_user_decision_engine_merges_mid_run_linked_request_into_context(tmp
 
     class FakeMediaServer:
         async def list_users(self) -> list[dict[str, str]]:
-            return [{"Id": "user-1", "Name": "alice"}, {"Id": "user-2", "Name": "bob"}]
+            return [{"Id": "user-1", "Name": "alice", "Policy": {}}, {"Id": "user-2", "Name": "bob"}]
 
         async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict]:
             return []

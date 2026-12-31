@@ -31,10 +31,16 @@ def test_profile_architect_max_tokens_default() -> None:
 def test_profile_architect_grouping_defaults() -> None:
     settings = Settings()
 
-    assert settings.profile_use_full_history is False
+    assert settings.profile_use_full_history is True
+    assert settings.profile_history_half_life_days == 90
     assert settings.profile_recent_signal_weight_percent == 75
     assert settings.profile_architect_top_titles_limit == 8
     assert settings.profile_architect_recent_momentum_limit == 5
+
+
+def test_profile_history_half_life_accepts_blank_and_positive_values() -> None:
+    assert Settings(profile_history_half_life_days="").profile_history_half_life_days == 90
+    assert Settings(profile_history_half_life_days="30").profile_history_half_life_days == 30
 
 
 def test_profile_llm_enrichment_defaults() -> None:
