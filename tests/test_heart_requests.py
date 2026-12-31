@@ -16,8 +16,11 @@ from app.core.settings import Settings
 
 
 USER_ID = "66456a3a-4cd3-46e3-83ce-254e99d4b09a"
-ON_DEMAND_PATH = "/data/on-demand/gelato/The Matrix (1999)/The Matrix.mkv"
-LOCAL_PATH = "/data/movies/The Matrix (1999)/The Matrix.mkv"
+# Live shapes from the Jellyfin 12.3 read-only check: a Gelato stub is LocationType Remote with a
+# gelato:// path and a ParentId that is not the library's ItemId; a local movie is FileSystem under
+# /data/media/movies.
+GELATO_PATH = "gelato://stub/tt0416449"
+LOCAL_PATH = "/data/media/movies/The Matrix (1999)/The Matrix.mkv"
 
 
 class FakeSeer:
@@ -52,16 +55,18 @@ class FakeSeer:
 class FakeMediaServer:
     def __init__(self, favorites: list[dict] | None = None) -> None:
         self.favorite_calls: list[str] = []
+        self.folder_calls: list[int] = []
         self.favorites = list(favorites or [])
         self.folders = [
-            {"Name": "Gelato", "ItemId": "lib-gelato", "Locations": ["/data/on-demand/gelato"]},
-            {"Name": "Movies", "ItemId": "lib-movies", "Locations": ["/data/movies"]},
+            {"Name": "Gelato", "ItemId": "lib-gelato", "Locations": ["/data/on-demand/gelato/netflix-movies"]},
+            {"Name": "Movies", "ItemId": "lib-movies", "Locations": ["/data/media/movies"]},
         ]
 
     async def list_users(self) -> list[dict]:
         return [{"Id": USER_ID, "Name": "alice"}]
 
     async def get_library_folders(self) -> list[dict]:
+        self.folder_calls.append(1)
         return list(self.folders)
 
     async def get_favorite_items(self, user_id: str) -> list[dict]:
@@ -74,17 +79,24 @@ def movie(
     *,
     tmdb: str = "603",
     title: str = "The Matrix",
-    path: str = ON_DEMAND_PATH,
+    path: str = GELATO_PATH,
     year: int = 1999,
+    location_type: str = "Remote",
 ) -> dict:
     return {
         "Id": item_id,
         "Name": title,
         "Type": "Movie",
         "Path": path,
+        "LocationType": location_type,
+        "ParentId": "not-the-library-item-id",
         "ProviderIds": {"Tmdb": tmdb},
         "ProductionYear": year,
     }
+
+
+def local_movie(item_id: str = "jf-local", *, tmdb: str = "603", title: str = "The Matrix") -> dict:
+    return movie(item_id, tmdb=tmdb, title=title, path=LOCAL_PATH, location_type="FileSystem")
 
 
 def series(item_id: str = "jf-series", *, tmdb: str = "1399", title: str = "Game of Thrones") -> dict:
@@ -92,21 +104,29 @@ def series(item_id: str = "jf-series", *, tmdb: str = "1399", title: str = "Game
         "Id": item_id,
         "Name": title,
         "Type": "Series",
-        "Path": "/data/on-demand/gelato/Game of Thrones/Season 1.mkv",
+        "Path": "gelato://stub/tt0944947",
+        "LocationType": "Remote",
+        "ParentId": "not-the-library-item-id",
         "ProviderIds": {"Tmdb": tmdb},
         "ProductionYear": 2011,
     }
 
 
 class Harness:
-    def __init__(self, tmp_path, *, favorites: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        tmp_path,
+        *,
+        favorites: list[dict] | None = None,
+        on_demand_libraries: str = "",
+    ) -> None:
         self.tmp_path = tmp_path
         self.settings = Settings(
             data_dir=tmp_path / "data",
             profiles_dir=tmp_path / "profiles",
             logs_dir=tmp_path / "logs",
             log_file=tmp_path / "logs" / "vanguarr.log",
-            on_demand_libraries="Gelato",
+            on_demand_libraries=on_demand_libraries,
         )
         self.engine = create_engine(
             f"sqlite:///{tmp_path / 'vanguarr.db'}",
@@ -407,6 +427,7 @@ def test_profile_off_is_not_polled_and_requests_nothing(tmp_path) -> None:
 
     assert result["profiles_checked"] == 0
     assert harness.media.favorite_calls == []
+    assert harness.media.folder_calls == []
     assert harness.seer.calls == []
     assert harness.rows(HeartRequest) == []
 
@@ -525,26 +546,56 @@ def test_heart_settings_defaults_leave_upgrades_unchanged() -> None:
     }
 
 
-def test_on_demand_marker_uses_library_locations_and_library_id() -> None:
+def test_on_demand_marker_uses_location_type_and_the_optional_library_list() -> None:
     folders = [
         {
             "name": "Gelato",
             "item_id": "a1b2c3d4-0000-0000-0000-000000000001",
-            "locations": ["/data/on-demand/gelato"],
+            "locations": ["/data/on-demand/gelato/netflix-movies"],
         },
-        {"name": "Movies", "item_id": "a1b2c3d4-0000-0000-0000-000000000002", "locations": ["/data/movies"]},
+        {"name": "Movies", "item_id": "a1b2c3d4-0000-0000-0000-000000000002", "locations": ["/data/media/movies"]},
     ]
     roots, library_ids = heart_requests.resolve_on_demand_targets(folders, ["gelato"])
 
-    assert roots == ["/data/on-demand/gelato"]
-    assert heart_requests.item_is_on_demand({"Path": ON_DEMAND_PATH}, roots=roots, library_item_ids=library_ids)
-    assert not heart_requests.item_is_on_demand({"Path": LOCAL_PATH}, roots=roots, library_item_ids=library_ids)
-    assert not heart_requests.item_is_on_demand({"Path": "/data/on-demand/gelato-old/x.mkv"}, roots=roots, library_item_ids=library_ids)
+    assert roots == ["/data/on-demand/gelato/netflix-movies"]
+
+    # Live Gelato shape: Remote with a gelato:// path, ParentId not the library id. No setting needed.
+    assert heart_requests.item_is_on_demand(movie(), roots=[], library_item_ids=set())
+    # The numeric enum (Remote = 1) is accepted too.
     assert heart_requests.item_is_on_demand(
-        {"ParentId": "A1B2C3D4-0000-0000-0000-000000000001"},
-        roots=[],
+        {"Path": GELATO_PATH, "LocationType": 1}, roots=[], library_item_ids=set()
+    )
+
+    # A FileSystem movie outside the listed libraries stays local.
+    assert not heart_requests.item_is_on_demand(local_movie(), roots=roots, library_item_ids=library_ids)
+    assert not heart_requests.item_is_on_demand(
+        movie(path=LOCAL_PATH, location_type="FileSystem"), roots=[], library_item_ids=set()
+    )
+    # An ordinary file inside a listed on-demand library root is on demand (optional extra).
+    assert heart_requests.item_is_on_demand(
+        {
+            "Path": "/data/on-demand/gelato/netflix-movies/Big Buck Bunny.mkv",
+            "LocationType": "FileSystem",
+        },
+        roots=roots,
         library_item_ids=library_ids,
     )
+    assert not heart_requests.item_is_on_demand(
+        {"Path": "/data/on-demand/gelato/netflix-movies-old/x.mkv", "LocationType": "FileSystem"},
+        roots=roots,
+        library_item_ids=library_ids,
+    )
+    # Channel, virtual, offline, unknown and pathless items are never on demand.
+    assert not heart_requests.item_is_on_demand(movie(path="", location_type="Remote"), roots=roots, library_item_ids=library_ids)
+    assert not heart_requests.item_is_on_demand(movie(location_type="Virtual"), roots=roots, library_item_ids=library_ids)
+    assert not heart_requests.item_is_on_demand(movie(location_type="Offline"), roots=roots, library_item_ids=library_ids)
+    channel_item = {
+        "Path": "/data/on-demand/gelato/netflix-movies/live.mkv",
+        "LocationType": "FileSystem",
+        "SourceType": "Channel",
+        "ChannelId": "chan-1",
+    }
+    assert not heart_requests.item_is_on_demand(channel_item, roots=roots, library_item_ids=library_ids)
 
 
 def test_library_media_gains_on_demand_column_from_an_old_table(tmp_path, monkeypatch) -> None:
@@ -622,3 +673,173 @@ def test_favorites_failure_skips_the_profile_without_cancelling_pending_requests
     row = harness.rows(HeartRequest)[0]
     assert row.state == "pending"
     assert harness.heart_logs() == []
+
+
+def test_remote_gelato_heart_is_queued_then_sent_once_without_any_setting(tmp_path) -> None:
+    # A fresh install with On-Demand Libraries blank: the live Gelato shape alone must be enough.
+    harness = Harness(tmp_path, on_demand_libraries="")
+    t0 = datetime(2026, 12, 30, 12, 0, 0)
+    harness.enable(mode="first_season")
+    harness.media.favorites.append(movie())
+
+    assert harness.poll(t0)["queued"] == 1
+    result = harness.poll(t0 + timedelta(minutes=11))
+
+    assert result["requested"] == 1
+    assert harness.seer.calls == [
+        {
+            "media_type": "movie",
+            "media_id": 603,
+            "tvdb_id": None,
+            "seasons": None,
+            "seer_user_id": None,
+        }
+    ]
+    assert harness.rows(HeartRequest)[0].state == "submitted"
+    log = harness.heart_logs()[0]
+    assert (log.engine, log.source, log.decision, log.requested) == ("heart_requests", "heart", "REQUEST", True)
+    # A blank On-Demand Libraries list means the poll makes no Jellyfin library request either.
+    assert harness.media.folder_calls == []
+
+
+def test_remote_gelato_title_with_a_filesystem_copy_is_skipped(tmp_path) -> None:
+    harness = Harness(tmp_path, on_demand_libraries="")
+    t0 = datetime(2026, 12, 30, 12, 0, 0)
+    harness.enable(mode="first_season")
+    with harness.session_factory() as session:
+        session.add(
+            LibraryMedia(
+                source_provider="jellyfin",
+                media_server_id="jf-local-603",
+                media_type="movie",
+                title="The Matrix",
+                tmdb_id=603,
+                production_year=1999,
+                state="available",
+                on_demand=False,
+                payload_json=json.dumps(local_movie()),
+            )
+        )
+        session.commit()
+
+    harness.media.favorites.append(movie())
+    harness.poll(t0)
+    result = harness.poll(t0 + timedelta(minutes=11))
+
+    assert result["skipped"] == 1
+    assert harness.seer.calls == []
+    assert harness.rows(HeartRequest)[0].state == "skipped"
+    log = harness.heart_logs()[0]
+    assert (log.decision, log.source) == ("SKIP", "heart")
+    assert "local copy" in log.reasoning
+
+
+def test_preupgrade_gelato_row_does_not_block_its_own_heart_request(tmp_path) -> None:
+    # Before the next Library Sync an indexed Gelato row still has on_demand = False; its stored
+    # Jellyfin payload carries LocationType Remote, so it must not be mistaken for a local copy.
+    harness = Harness(tmp_path, on_demand_libraries="")
+    t0 = datetime(2026, 12, 30, 12, 0, 0)
+    harness.enable(mode="first_season")
+    with harness.session_factory() as session:
+        session.add(
+            LibraryMedia(
+                source_provider="jellyfin",
+                media_server_id="jf-matrix",
+                media_type="movie",
+                title="The Matrix",
+                tmdb_id=603,
+                production_year=1999,
+                state="available",
+                on_demand=False,
+                payload_json=json.dumps(movie()),
+            )
+        )
+        session.commit()
+
+    harness.media.favorites.append(movie())
+    harness.poll(t0)
+    result = harness.poll(t0 + timedelta(minutes=11))
+
+    assert result["requested"] == 1
+    assert result["skipped"] == 0
+    assert len(harness.seer.calls) == 1
+
+
+def test_optional_on_demand_library_list_marks_ordinary_files_on_demand(tmp_path) -> None:
+    harness = Harness(tmp_path, on_demand_libraries="Gelato")
+    t0 = datetime(2026, 12, 30, 12, 0, 0)
+    harness.enable(mode="first_season")
+
+    file_item = movie(
+        "jf-file",
+        tmdb="701",
+        title="Big Buck Bunny",
+        path="/data/on-demand/gelato/netflix-movies/Big Buck Bunny.mkv",
+        location_type="FileSystem",
+    )
+    local_item = local_movie("jf-local-701", tmdb="701", title="Big Buck Bunny")
+    harness.media.favorites.extend([file_item, local_item])
+
+    first = harness.poll(t0)
+    assert harness.media.folder_calls, "the optional library list needs the library folders"
+    result = harness.poll(t0 + timedelta(minutes=11))
+
+    # The listed-library FileSystem item is on demand; the FileSystem item in the normal library is not.
+    assert first["queued"] == 1
+    assert result["requested"] == 1
+    assert [call["media_id"] for call in harness.seer.calls] == [701]
+
+
+def test_library_sync_marks_remote_rows_on_demand(tmp_path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'sync.db'}", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    class FakeJellyfin:
+        async def get_library_folders(self):
+            return [
+                {
+                    "Name": "Gelato",
+                    "ItemId": "lib-gelato",
+                    "Locations": ["/data/on-demand/gelato/netflix-movies"],
+                },
+                {"Name": "Movies", "ItemId": "lib-movies", "Locations": ["/data/media/movies"]},
+            ]
+
+        async def get_library_items(self, parent_id=None):
+            if parent_id == "lib-gelato":
+                return [movie("gelato-1", tmdb="603", title="The Matrix")]
+            if parent_id == "lib-movies":
+                return [local_movie("local-1", tmdb="604", title="The Matrix Reloaded")]
+            return []
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        suggestions_enabled=False,
+    )
+
+    class FakeMediaServer:
+        async def list_users(self):
+            return []
+
+    service = VanguarrService(
+        settings=settings,
+        media_server=FakeMediaServer(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+    fake_client = FakeJellyfin()
+    service._jellyfin_client = lambda: fake_client  # type: ignore[method-assign]
+
+    result = asyncio.run(service.run_library_sync())
+
+    assert result["status"] == "success"
+    with session_factory() as session:
+        rows = {row.media_server_id: row for row in session.scalars(select(LibraryMedia))}
+    assert rows["gelato-1"].on_demand is True
+    assert rows["local-1"].on_demand is False

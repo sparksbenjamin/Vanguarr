@@ -30,6 +30,10 @@ class FakeRunner:
         self.started.append("stremio_catalog")
         return True, "queued"
 
+    async def launch_heart_requests_async(self) -> tuple[bool, str]:
+        self.started.append("heart_requests")
+        return True, "queued"
+
 
 class FakeSettingsManager:
     def __init__(self, current: Settings) -> None:
@@ -68,12 +72,15 @@ def test_engine_scheduler_registers_toggles_reconfigures_and_shuts_down(tmp_path
 
         scheduler.start()
         jobs = {job["id"]: job for job in scheduler.snapshot()}
+        # The heart poll job is always registered while the scheduler is on; the poll itself makes no
+        # Jellyfin request when no profile has heart requests enabled.
         assert set(jobs) == {
             "profile_architect",
             "decision_engine",
             "library_sync",
             "request_status_sync",
             "stremio_catalog",
+            "heart_requests",
         }
         internal = scheduler._scheduler
         internal_jobs = {job.id: job for job in internal.get_jobs()}
@@ -82,6 +89,8 @@ def test_engine_scheduler_registers_toggles_reconfigures_and_shuts_down(tmp_path
         assert "hour='2'" in str(trigger)
         assert "minute='15'" in str(trigger)
         assert "day_of_week='1'" in str(trigger)
+        heart_trigger = internal_jobs["heart_requests"].trigger
+        assert "minute='*/5'" in str(heart_trigger)
 
         manager.current = _settings(
             tmp_path,
@@ -96,7 +105,7 @@ def test_engine_scheduler_registers_toggles_reconfigures_and_shuts_down(tmp_path
         refreshed = scheduler._scheduler
         assert refreshed is not internal
         refreshed_jobs = {job.id: job for job in refreshed.get_jobs()}
-        assert set(refreshed_jobs) == {"profile_architect", "decision_engine"}
+        assert set(refreshed_jobs) == {"profile_architect", "decision_engine", "heart_requests"}
         assert "hour='1'" in str(refreshed_jobs["profile_architect"].trigger)
         assert "minute='45'" in str(refreshed_jobs["profile_architect"].trigger)
 
