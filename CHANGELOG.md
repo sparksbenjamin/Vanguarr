@@ -6,11 +6,14 @@ All notable changes to Vanguarr are tracked here.
 
 ### Changes
 
-* The Jellyfin plugin now ships one build per supported Jellyfin line from the same source: a Jellyfin 10.11 build and a Jellyfin 12.3 build, each packaged as its own zip. Installation on a 10.11 server is unchanged.
+* The Jellyfin plugin now ships one build per supported Jellyfin line from the same source: a Jellyfin 10.11 build and a Jellyfin 12.3 build, each packaged as its own zip. Plugin `1.2.6.0` is the Jellyfin 12.3 build; `1.2.5.0` stays the Jellyfin 10.11 build. Installation on a 10.11 server is unchanged.
 
 ### Fixes
 
 * Fixed Library Sync indexing only a handful of movies when Jellyfin's default box set collapsing answered `/Items` queries with `BoxSet` rows instead of the real titles. The Jellyfin library, playback history, resumable and favourite queries now ask for uncollapsed items, so playable movies and series hidden inside box sets are indexed and available to profiles, suggestions and the candidate filters.
+* Batched the request-history payload lookup and the per-run library/request context loads used by the Decision Engine, so request history and multi-user runs issue a bounded number of queries instead of scaling with rows and users.
+* Library Sync no longer rewrites every library row on every run; unchanged rows get a single bulk `last_seen_at` refresh, making no-change syncs much lighter.
+* Bounded Plex history metadata fetches to 6 concurrent requests, matching TMDb enrichment, so long Plex histories no longer send hundreds of simultaneous requests to the Plex server.
 
 ## [0.2.2] - 2026-04-14
 

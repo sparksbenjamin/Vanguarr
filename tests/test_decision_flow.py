@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import asyncio
 from typing import Any
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from app.api.seer import SeerRequestResult
@@ -20,7 +20,12 @@ from app.core.models import (
 )
 from app.core.prompts import build_decision_messages, build_profile_enrichment_messages, build_suggestion_messages
 from app.core.settings import Settings
-from app.core.services import ProfileStore, VanguarrService, normalize_jellyfin_user_id
+from app.core.services import (
+    ProfileStore,
+    VanguarrService,
+    _decision_run_context,
+    normalize_jellyfin_user_id,
+)
 
 
 def test_select_recommendation_seeds_prefers_top_watched_titles() -> None:
@@ -1789,6 +1794,140 @@ def test_library_sync_skips_suggestion_refresh_when_library_is_unchanged(tmp_pat
     assert sync_logs[0].decision == "SYNC"
 
 
+def test_library_sync_no_change_run_writes_no_per_row_updates(tmp_path) -> None:
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def library_item(item_id: str, title: str, overview: str) -> dict[str, Any]:
+        return {
+            "Id": item_id,
+            "Name": title,
+            "SortName": title,
+            "Type": "Movie",
+            "Overview": overview,
+            "Genres": ["Sci-Fi", "Drama"],
+            "CommunityRating": 8.1,
+            "ProviderIds": {"Tmdb": f"3298{item_id[-2:]}"},
+            "PremiereDate": "2016-11-11T00:00:00.0000000Z",
+            "ProductionYear": 2016,
+        }
+
+    class FakeMediaServer:
+        async def list_users(self) -> list[dict[str, str]]:
+            return []
+
+    class FakeJellyfinClient:
+        def __init__(self) -> None:
+            self.items = [
+                library_item("item-01", "Arrival", "First contact drama."),
+                library_item("item-02", "Contact", "Signal from space."),
+                library_item("item-03", "Moon", "Lunar mining story."),
+            ]
+
+        async def get_library_folders(self):
+            return []
+
+        async def get_library_items(self, parent_id=None):
+            return [dict(item) for item in self.items]
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        suggestions_enabled=False,
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=FakeMediaServer(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+    fake_client = FakeJellyfinClient()
+    service._jellyfin_client = lambda: fake_client  # type: ignore[method-assign]
+
+    first = asyncio.run(service.run_library_sync())
+    assert first["status"] == "success"
+    assert first["added"] == 3
+    assert first["unchanged"] == 0
+    assert first["material_changes"] == 3
+
+    old_seen = datetime(2020, 1, 1, 0, 0, 0)
+    with session_factory() as session:
+        for row in session.scalars(select(LibraryMedia)):
+            row.last_seen_at = old_seen
+        session.commit()
+
+    library_updates: list[tuple[str, Any, bool]] = []
+
+    def capture_statement(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().lower().startswith("update library_media"):
+            library_updates.append((statement, parameters, executemany))
+
+    event.listen(engine, "before_cursor_execute", capture_statement)
+    try:
+        second = asyncio.run(service.run_library_sync())
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_statement)
+
+    assert second["status"] == "success"
+    assert second["indexed"] == 3
+    assert second["added"] == 0
+    assert second["updated"] == 0
+    assert second["unchanged"] == 3
+    assert second["removed"] == 0
+    assert second["material_changes"] == 0
+
+    # The unchanged path must not emit per-row ORM updates; at most one set-based
+    # UPDATE for the last_seen_at refresh is allowed.
+    row_write_operations = sum(len(params) if many else 1 for statement, params, many in library_updates)
+    assert all(not many for _statement, _params, many in library_updates)
+    assert row_write_operations == 1
+
+    with session_factory() as session:
+        rows = {row.media_server_id: row for row in session.scalars(select(LibraryMedia))}
+    assert set(rows) == {"item-01", "item-02", "item-03"}
+    assert all(row.state == "available" for row in rows.values())
+    refreshed_at = {row.last_seen_at for row in rows.values()}
+    assert len(refreshed_at) == 1
+    assert next(iter(refreshed_at)) > old_seen
+
+    # A third run with one changed, one unchanged and one missing item keeps the
+    # existing change counts and state transitions.
+    missing_seen = datetime(2021, 1, 1, 0, 0, 0)
+    with session_factory() as session:
+        missing_row = session.scalar(select(LibraryMedia).where(LibraryMedia.media_server_id == "item-03"))
+        missing_row.last_seen_at = missing_seen
+        session.commit()
+
+    fake_client.items = [
+        library_item("item-01", "Arrival", "First contact drama, updated overview."),
+        library_item("item-02", "Contact", "Signal from space."),
+    ]
+    third = asyncio.run(service.run_library_sync())
+
+    assert third["status"] == "success"
+    assert third["indexed"] == 2
+    assert third["added"] == 0
+    assert third["updated"] == 1
+    assert third["unchanged"] == 1
+    assert third["removed"] == 1
+    assert third["material_changes"] == 2
+
+    with session_factory() as session:
+        rows = {row.media_server_id: row for row in session.scalars(select(LibraryMedia))}
+    assert rows["item-01"].state == "available"
+    assert rows["item-01"].overview == "First contact drama, updated overview."
+    assert rows["item-01"].last_seen_at > old_seen
+    assert rows["item-02"].state == "available"
+    assert rows["item-02"].last_seen_at > old_seen
+    assert rows["item-03"].state == "removed"
+    assert rows["item-03"].last_seen_at == missing_seen
+
+
 def test_suggestion_ai_cache_reuses_existing_llm_vote(tmp_path) -> None:
     engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
     session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -2933,3 +3072,437 @@ def test_preview_decision_candidates_returns_review_cards(tmp_path) -> None:
     assert preview["candidates"][0]["title"] == "Courtroom Return"
     assert preview["candidates"][0]["decision"] == "REQUEST"
     assert preview["candidates"][0]["llm_vote"] == "REQUEST"
+
+
+def test_request_history_payload_lookup_batches_queries_and_matches_per_row_results(tmp_path) -> None:
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+    )
+    service = VanguarrService(
+        settings=settings,
+        media_server=SimpleNamespace(),
+        seer=SimpleNamespace(),
+        tmdb=SimpleNamespace(),
+        llm=SimpleNamespace(),
+        session_factory=session_factory,
+    )
+
+    base_time = datetime(2026, 1, 1, 8, 0, 0)
+
+    def decision_log(
+        *,
+        username: str,
+        media_type: str,
+        media_id: int,
+        media_title: str,
+        requested: bool,
+        request_id: int | None,
+        created_at: datetime,
+        payload_json: str,
+    ) -> DecisionLog:
+        return DecisionLog(
+            engine="decision_engine",
+            username=username,
+            media_type=media_type,
+            media_id=media_id,
+            media_title=media_title,
+            source="recommended:Seed",
+            decision="REQUEST" if requested else "IGNORE",
+            confidence=0.8,
+            threshold=0.72,
+            requested=requested,
+            request_id=request_id,
+            reasoning="r",
+            payload_json=payload_json,
+            created_at=created_at,
+            error=None,
+        )
+
+    with session_factory() as session:
+        for index in range(10):
+            session.add(
+                RequestedMedia(
+                    username="alice",
+                    media_type="movie",
+                    media_id=100 + index,
+                    media_title=f"Movie {index}",
+                    source="recommended:Seed",
+                    seer_request_id=900 + index,
+                )
+            )
+        session.add(
+            RequestedMedia(
+                username="alice",
+                media_type="tv",
+                media_id=555,
+                media_title="Unlinked Show",
+                source="recommended:Seed",
+                seer_request_id=None,
+            )
+        )
+        session.commit()
+
+        session.add_all(
+            [
+                decision_log(
+                    username="alice",
+                    media_type="movie",
+                    media_id=100,
+                    media_title="Movie 0",
+                    requested=True,
+                    request_id=900,
+                    created_at=base_time + timedelta(hours=1),
+                    payload_json=json.dumps({"genres": ["own"]}),
+                ),
+                decision_log(
+                    username="bob",
+                    media_type="movie",
+                    media_id=999,
+                    media_title="Other",
+                    requested=True,
+                    request_id=9999,
+                    created_at=base_time + timedelta(hours=2),
+                    payload_json=json.dumps({"genres": ["global-requested"]}),
+                ),
+                decision_log(
+                    username="bob",
+                    media_type="tv",
+                    media_id=777,
+                    media_title="Request Id Only",
+                    requested=False,
+                    request_id=900,
+                    created_at=base_time + timedelta(hours=3),
+                    payload_json=json.dumps({"genres": ["request-id-only"]}),
+                ),
+                decision_log(
+                    username="alice",
+                    media_type="tv",
+                    media_id=555,
+                    media_title="Unlinked Show",
+                    requested=True,
+                    request_id=None,
+                    created_at=base_time + timedelta(minutes=30),
+                    payload_json=json.dumps({"genres": ["unlinked-match"]}),
+                ),
+                decision_log(
+                    username="carol",
+                    media_type="tv",
+                    media_id=555,
+                    media_title="Unlinked Show",
+                    requested=False,
+                    request_id=None,
+                    created_at=base_time + timedelta(hours=5),
+                    payload_json=json.dumps({"genres": ["unlinked-should-not-match"]}),
+                ),
+                decision_log(
+                    username="bob",
+                    media_type="tv",
+                    media_id=105,
+                    media_title="Movie 5",
+                    requested=False,
+                    request_id=905,
+                    created_at=base_time + timedelta(hours=6),
+                    payload_json="{broken",
+                ),
+            ]
+        )
+        session.commit()
+
+    with session_factory() as session:
+        requested_rows = list(session.scalars(select(RequestedMedia).order_by(RequestedMedia.id.asc())))
+        expected_payloads = {int(row.id): service._requested_media_payload(session, row) for row in requested_rows}
+        batched_payloads = service._requested_media_payloads(session, requested_rows)
+
+    assert batched_payloads == expected_payloads
+    by_media_id = {int(row.media_id): row.id for row in requested_rows}
+    assert batched_payloads[by_media_id[100]]["genres"] == ["request-id-only"]
+    assert batched_payloads[by_media_id[105]] == {}
+    assert batched_payloads[by_media_id[555]]["genres"] == ["unlinked-match"]
+
+    captured: list[str] = []
+
+    def capture_statement(conn, cursor, statement, parameters, context, executemany):
+        captured.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture_statement)
+    try:
+        history = service.get_request_history("alice", limit=20)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_statement)
+
+    history_by_title = {item["media_title"]: item for item in history}
+    assert len(history) == 11
+    assert history_by_title["Movie 0"]["genres"] == ["request-id-only"]
+    assert history_by_title["Movie 5"]["genres"] == []
+    assert history_by_title["Unlinked Show"]["genres"] == ["unlinked-match"]
+
+    selects = [statement for statement in captured if statement.lstrip().upper().startswith("SELECT")]
+    decision_log_selects = [statement for statement in selects if "from decision_logs" in statement.lower()]
+    assert len(decision_log_selects) == 6
+    assert len(selects) == 10
+
+
+def test_all_user_decision_engine_loads_request_and_library_context_once_per_run(tmp_path) -> None:
+    import re
+
+    def run_engine(user_count: int) -> tuple[dict[str, Any], dict[str, int]]:
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+        Base.metadata.create_all(bind=engine)
+
+        settings = Settings(
+            data_dir=tmp_path / f"data-{user_count}",
+            profiles_dir=tmp_path / f"profiles-{user_count}",
+            logs_dir=tmp_path / f"logs-{user_count}",
+            log_file=tmp_path / f"logs-{user_count}" / "vanguarr.log",
+            tmdb_candidate_enrichment_limit=0,
+            decision_shortlist_limit=2,
+            request_threshold=0.99,
+        )
+
+        with session_factory() as session:
+            session.add(
+                LibraryMedia(
+                    source_provider="jellyfin",
+                    media_server_id="tv-1",
+                    media_type="tv",
+                    title="Show Alpha",
+                    sort_title="Show Alpha",
+                    state="available",
+                    tmdb_id=501,
+                    tvdb_id=55,
+                    content_fingerprint="fp-tv",
+                    payload_json="{}",
+                )
+            )
+            session.add(
+                LibraryMedia(
+                    source_provider="jellyfin",
+                    media_server_id="movie-1",
+                    media_type="movie",
+                    title="Movie One",
+                    sort_title="Movie One",
+                    state="available",
+                    tmdb_id=101,
+                    content_fingerprint="fp-movie",
+                    payload_json="{}",
+                )
+            )
+            session.add(
+                RequestedMedia(
+                    username="bob",
+                    media_type="movie",
+                    media_id=444,
+                    media_title="Requested Elsewhere",
+                    source="recommended:Seed",
+                    seer_request_id=4444,
+                )
+            )
+            session.commit()
+
+        users = [{"Id": f"user-{index}", "Name": f"user{index}"} for index in range(user_count)]
+
+        class FakeMediaServer:
+            async def list_users(self) -> list[dict[str, str]]:
+                return users
+
+            async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict[str, Any]]:
+                played_at = (datetime.utcnow() - timedelta(days=1)).replace(microsecond=0).isoformat() + "Z"
+                return [
+                    {
+                        "Name": "Episode 1",
+                        "SeriesName": "Show Alpha",
+                        "Type": "Episode",
+                        "Genres": ["Sci-Fi"],
+                        "CommunityRating": 8.4,
+                        "ProviderIds": {"Tmdb": "999"},
+                        "UserData": {"LastPlayedDate": played_at},
+                    }
+                ]
+
+            async def get_favorite_items(self, user_id: str) -> list[dict[str, Any]]:
+                return []
+
+        class FakeSeer:
+            async def discover_candidates(self, *args, **kwargs) -> list[dict[str, Any]]:
+                return []
+
+        service = VanguarrService(
+            settings=settings,
+            media_server=FakeMediaServer(),
+            seer=FakeSeer(),
+            tmdb=SimpleNamespace(enabled=False),
+            llm=SimpleNamespace(),
+            session_factory=session_factory,
+        )
+        for user in users:
+            service.profile_store.write_payload(
+                user["Name"],
+                {
+                    "username": user["Name"],
+                    "profile_state": "ready",
+                    "history_count": 1,
+                    "summary_block": "summary",
+                    "enabled": True,
+                },
+            )
+
+        table_selects = {"library_media": 0, "requested_media": 0}
+
+        def capture_statement(conn, cursor, statement, parameters, context, executemany):
+            if not statement.lstrip().upper().startswith("SELECT"):
+                return
+            lowered = statement.lower()
+            for table in table_selects:
+                if re.search(rf"\bfrom {table}\b", lowered):
+                    table_selects[table] += 1
+
+        event.listen(engine, "before_cursor_execute", capture_statement)
+        try:
+            result = asyncio.run(service.run_decision_engine())
+        finally:
+            event.remove(engine, "before_cursor_execute", capture_statement)
+
+        return result, table_selects
+
+    two_users_result, two_users_counts = run_engine(2)
+    three_users_result, three_users_counts = run_engine(3)
+
+    assert two_users_result["status"] == "success"
+    assert three_users_result["status"] == "success"
+    assert two_users_counts == three_users_counts
+    assert three_users_counts == {"library_media": 2, "requested_media": 3}
+
+
+def test_all_user_decision_engine_merges_mid_run_linked_request_into_context(tmp_path) -> None:
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    Base.metadata.create_all(bind=engine)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        profiles_dir=tmp_path / "profiles",
+        logs_dir=tmp_path / "logs",
+        log_file=tmp_path / "logs" / "vanguarr.log",
+        request_threshold=0.2,
+        decision_shortlist_limit=2,
+        tmdb_candidate_enrichment_limit=0,
+    )
+    with session_factory() as session:
+        session.add(
+            RequestedMedia(
+                username="bob",
+                media_type="movie",
+                media_id=55,
+                media_title="Shared Film",
+                source="recommended:Seed",
+                seer_request_id=700,
+                created_at=datetime(2026, 1, 1, 10, 0, 0),
+            )
+        )
+        session.add(
+            RequestedMedia(
+                username="alice",
+                media_type="movie",
+                media_id=55,
+                media_title="Shared Film",
+                source="recommended:Seed",
+                seer_request_id=None,
+                created_at=datetime(2026, 1, 1, 11, 0, 0),
+            )
+        )
+        session.commit()
+
+    class FakeMediaServer:
+        async def list_users(self) -> list[dict[str, str]]:
+            return [{"Id": "user-1", "Name": "alice"}, {"Id": "user-2", "Name": "bob"}]
+
+        async def get_playback_history(self, user_id: str, limit: int | None) -> list[dict]:
+            return []
+
+        async def get_favorite_items(self, user_id: str) -> list[dict]:
+            return []
+
+    class FakeSeer:
+        async def request_media(self, media_type: str, media_id: int, *, tvdb_id: int | None = None):
+            return SeerRequestResult(created=True, request_id=999, status_code=201)
+
+        async def discover_candidates(self, *args, **kwargs) -> list[dict]:
+            return []
+
+    class FakeLLM:
+        async def generate_json(self, *args, **kwargs) -> dict:
+            return {"decision": "REQUEST", "confidence": 0.95, "reasoning": "Fits the profile."}
+
+    service = VanguarrService(
+        settings=settings,
+        media_server=FakeMediaServer(),
+        seer=FakeSeer(),
+        tmdb=SimpleNamespace(enabled=False),
+        llm=FakeLLM(),
+        session_factory=session_factory,
+    )
+    for username in ("alice", "bob"):
+        service.profile_store.write_payload(
+            username,
+            {"username": username, "enabled": True, "summary_block": "summary"},
+        )
+
+    candidate = {
+        "media_type": "movie",
+        "media_id": 55,
+        "title": "Shared Film",
+        "overview": "A film both users want.",
+        "genres": ["Drama"],
+        "rating": 8.0,
+        "vote_count": 100,
+        "popularity": 50,
+        "release_date": "2025-01-01",
+        "sources": ["recommended:Seed"],
+        "source_lanes": ["top_seed"],
+        "media_info": {},
+        "external_ids": {"tmdb": "55"},
+        "recommendation_features": {
+            "deterministic_score": 0.9,
+            "analysis_summary": "Strong fit.",
+            "lane_tags": ["top_seed"],
+        },
+    }
+    context_owner_seen: dict[str, str | None] = {}
+
+    async def fake_prepare(user: dict[str, Any], *, shortlist_limit=None, existing_payload=None) -> dict[str, Any]:
+        username = str(user.get("Name"))
+        run_context = _decision_run_context.get()
+        row = run_context["requested_by_key"].get(("movie", 55)) if run_context is not None else None
+        context_owner_seen[username] = str(row.username) if row is not None else None
+        return {
+            "profile_payload": {"username": username, "summary_block": "summary"},
+            "viewing_history": {},
+            "shortlisted_candidates": [candidate] if username == "alice" else [],
+            "requested_media_keys": set(),
+            "shared_request_matches": [],
+            "scored": 1 if username == "alice" else 0,
+            "skipped": 0,
+        }
+
+    service._prepare_decision_candidates_for_user = fake_prepare  # type: ignore[method-assign]
+
+    result = asyncio.run(service.run_decision_engine())
+
+    assert result["status"] == "success"
+    assert context_owner_seen["alice"] == "bob"
+    assert context_owner_seen["bob"] == "alice"
+    with session_factory() as session:
+        rows = {
+            str(row.username): row
+            for row in session.scalars(select(RequestedMedia).where(RequestedMedia.media_id == 55))
+        }
+    assert rows["alice"].seer_request_id == 999
+    assert rows["bob"].seer_request_id == 700

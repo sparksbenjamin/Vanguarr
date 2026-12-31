@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "1.2.6.0",
+        "changelog": "- Adds a build for Jellyfin 12.3 servers (.NET 10).\n- No change in behavior from 1.2.5.0, which stays the build for Jellyfin 10.11.\n",
+        "targetAbi": "12.3.0",
+        "sourceUrl": "https://raw.githubusercontent.com/sparksbenjamin/Vanguarr/main/jellyfin-plugin/dist/vanguarr-1.2.6.0-jf12.3.zip",
+        "checksum": "769581a28058b03dc4e147cc3e5a9b1e",
+        "timestamp": "2026-12-31T02:36:37Z"
+      },
+      {
         "version": "1.2.5.0",
         "changelog": "- Persists the generated folder artwork onto the native Suggested Movies and Suggested Shows view metadata so the stock Jellyfin web client can actually render the art.\n- Keeps the startup catalog initialization fix so the suggested folders still populate consistently after Jellyfin restarts.\n- Keeps the stock-client-focused setup with no extra Jellyfin plugin dependency.\n",
         "targetAbi": "10.11.0",
