@@ -10,9 +10,9 @@
 
   <!-- Jellyfin 10.11 servers run on .NET 9 and load the 10.11.3 packages. -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net9.0'">
-    <Version>1.2.7.0</Version>
-    <AssemblyVersion>1.2.7.0</AssemblyVersion>
-    <FileVersion>1.2.7.0</FileVersion>
+    <Version>1.2.9.0</Version>
+    <AssemblyVersion>1.2.9.0</AssemblyVersion>
+    <FileVersion>1.2.9.0</FileVersion>
   </PropertyGroup>
 
   <!-- Jellyfin 12.3 servers run on .NET 10 and load the 12.3.0 packages.
@@ -20,9 +20,9 @@
        highest version, so this build has to carry a higher version than the 10.11 build.
        JELLYFIN_12_3 marks API that only the 12.3 line has (linked-children rerouting). -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net10.0'">
-    <Version>1.2.8.0</Version>
-    <AssemblyVersion>1.2.8.0</AssemblyVersion>
-    <FileVersion>1.2.8.0</FileVersion>
+    <Version>1.2.10.0</Version>
+    <AssemblyVersion>1.2.10.0</AssemblyVersion>
+    <FileVersion>1.2.10.0</FileVersion>
     <DefineConstants>$(DefineConstants);JELLYFIN_12_3</DefineConstants>
   </PropertyGroup>
 
