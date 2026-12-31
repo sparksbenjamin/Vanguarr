@@ -19,8 +19,8 @@ from sqlalchemy import delete, select
 
 from app.api.base import ClientConfigError, ExternalServiceError
 from app.core.library_facts import collect_library_titles, load_tmdb_facts
-from app.core.models import LibraryMedia, ListImpression, PlaybackSession, StremioCatalogItem, SuggestedMedia
-from app.core.v041_contract import v041_title_key
+from app.core.models import LibraryMedia, ListImpression, PlaybackSession, StremioCatalogItem, SuggestedMedia, V041State
+from app.core.v041_contract import v041_timestamp, v041_title_key
 from app.core.viewing_merge import (
     _LibraryIndex,
     _jellyfin_ready,
@@ -37,6 +37,10 @@ logger = logging.getLogger("vanguarr.v041_lists")
 ENGINE = "v041_lists"
 ENGINE_LABEL = "V-041 Lists"
 SCORING_VERSION = "v041_recipe"
+# One-time milestone: the date the first fill was first observed complete. Stored once and
+# never removed: later gaps (a new title, a stale fact, a new session without details) only
+# mean those few titles score with what is known, and never turn the recipe off again.
+FIRST_FILL_KEY = "first_fill_complete_at"
 STREMIO_TYPE_BY_MEDIA = {"movie": "movie", "tv": "series"}
 
 
@@ -71,23 +75,59 @@ def _json_list(value: Any) -> list[str]:
     return [str(item).strip() for item in items if str(item or "").strip()]
 
 
-def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
-    """Whether the V-041 first fill is complete (facts for every library title, item details).
+def _read_first_fill_at(service: Any) -> str | None:
+    with service.session_scope() as session:
+        row = session.get(V041State, FIRST_FILL_KEY)
+        value = str(row.value or "").strip() if row is not None else ""
+    return value or None
 
-    Lists must not switch to the recipe while either side is still filling: until item details
-    arrive episodes cannot be tied to their show, and until TMDb facts arrive the recipe has
-    only genres and overviews to work with.
+
+def _record_first_fill_at(service: Any, moment: datetime) -> str:
+    stamp = v041_timestamp(moment) or ""
+    with service.session_scope() as session:
+        row = session.get(V041State, FIRST_FILL_KEY)
+        if row is None:
+            session.add(V041State(key=FIRST_FILL_KEY, value=stamp, recorded_at=moment))
+            try:
+                session.commit()
+            except Exception:  # noqa: BLE001 - a concurrent writer already stored the milestone
+                session.rollback()
+                existing = session.get(V041State, FIRST_FILL_KEY)
+                if existing is not None and str(existing.value or "").strip():
+                    return str(existing.value).strip()
+                raise
+        elif not str(row.value or "").strip():
+            row.value = stamp
+            session.commit()
+    return stamp
+
+
+def fill_status(service: Any, *, now: datetime | None = None) -> dict[str, Any]:
+    """Whether the V-041 first fill has been reached, plus what is waiting right now.
+
+    The first fill is a one-time milestone: the first time it is observed complete (facts for
+    every library title, every session's item details, the Playback Reporting import caught
+    up) the date is stored in ``v041_state`` and the fill stays complete forever. Existing
+    installs whose fill is done already are derived the same way on the first check. Later
+    gaps (a new title without facts, a fact past its 180-day refresh, a new session without
+    details) only show up as pending counts: those titles score with what is known, and the
+    lists never fall back to the older writers.
     """
     from app.core import library_facts, viewing_record
 
+    current = now or datetime.utcnow()
     facts_pending = library_facts.count_pending_facts(service, now=now)
     details_pending = viewing_record.count_pending_item_details(service)
     import_pending = viewing_record.import_pending(service)
+    completed_at = _read_first_fill_at(service)
+    if completed_at is None and facts_pending == 0 and details_pending == 0 and not import_pending:
+        completed_at = _record_first_fill_at(service, current) or None
     return {
         "facts_pending": facts_pending,
         "details_pending": details_pending,
         "import_pending": import_pending,
-        "complete": facts_pending == 0 and details_pending == 0 and not import_pending,
+        "completed_at": completed_at,
+        "complete": completed_at is not None,
     }
 
 

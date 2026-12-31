@@ -19,6 +19,7 @@ from app.core.models import (
     StremioCatalogItem,
     SuggestedMedia,
     TaskRun,
+    V041State,
     ViewingRecordState,
 )
 from app.core.scheduler import EngineScheduler
@@ -603,6 +604,7 @@ def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
         "facts_pending": 1,
         "details_pending": 0,
         "import_pending": False,
+        "completed_at": None,
         "complete": False,
     }
     assert scorer.calls == []
@@ -627,12 +629,12 @@ def test_list_refresh_waits_until_the_first_fill_is_complete(tmp_path) -> None:
     assert done["status"] == "success"
     assert {call["username"] for call in scorer.calls} == {"alice", "bob"}
     snapshot = harness.service.get_v041_lists_snapshot()
-    assert snapshot["fill"] == {
-        "facts_pending": 0,
-        "details_pending": 0,
-        "import_pending": False,
-        "complete": True,
-    }
+    fill = snapshot["fill"]
+    assert fill["facts_pending"] == 0
+    assert fill["details_pending"] == 0
+    assert fill["import_pending"] is False
+    assert fill["complete"] is True
+    assert isinstance(fill["completed_at"], str) and fill["completed_at"]
 
 
 def test_list_refresh_unblocks_after_deleted_item_details_are_marked_not_found(tmp_path) -> None:
@@ -746,47 +748,70 @@ def test_settings_page_shows_the_first_fill_note_while_pending(tmp_path) -> None
 
     with TestClient(main_module.app) as client:
         service = main_module.app.state.vanguarr
+        item_id = "ffffffff-ffff-ffff-ffff-fffffffffff1"
+        fact_key = "movie:999999"
         with service.session_scope() as session:
             state = session.get(ViewingRecordState, viewing_record.PLUGIN_IMPORT_KEY)
-            if state is not None:
-                state.value = "complete"
-            else:
+            if state is None:
                 session.add(
                     ViewingRecordState(key=viewing_record.PLUGIN_IMPORT_KEY, value="complete")
                 )
-        page = client.get("/settings/scheduling")
-        assert page.status_code == 200
-        assert "data-v041-fill-note" not in page.text
-
-        item_id = "ffffffff-ffff-ffff-ffff-fffffffffff1"
+            else:
+                state.value = "complete"
+            session.execute(delete(V041State).where(V041State.key == "first_fill_complete_at"))
+            session.add(
+                LibraryMedia(
+                    source_provider="jellyfin",
+                    media_server_id=item_id,
+                    media_type="movie",
+                    title="Fill Note Film",
+                    sort_title="fill note film",
+                    state="available",
+                    tmdb_id=999999,
+                )
+            )
         try:
+            # Pending facts and no milestone yet: the in-progress note is shown.
+            page = client.get("/settings/scheduling")
+            assert page.status_code == 200
+            assert "data-v041-fill-note" in page.text
+            assert "V-041 First Fill In Progress" in page.text
+            assert "data-v041-fill-done" not in page.text
+
+            # Facts arrive: the first fill is observed complete, the milestone is stored, and
+            # the status page shows the date and the waiting count.
             with service.session_scope() as session:
                 session.add(
-                    LibraryMedia(
-                        source_provider="jellyfin",
-                        media_server_id=item_id,
+                    LibraryFact(
+                        title_key=fact_key,
                         media_type="movie",
-                        title="Fill Note Film",
-                        sort_title="fill note film",
-                        state="available",
                         tmdb_id=999999,
+                        status="ok",
+                        facts_json=json.dumps({"certifications": {}}),
+                        fetched_at=datetime(2026, 1, 1),
+                        refresh_after=datetime(2099, 1, 1),
                     )
                 )
             page = client.get("/settings/library-facts")
             assert page.status_code == 200
-            assert "V-041 First Fill In Progress" in page.text
-            assert "library title(s) still need TMDb facts" in page.text
-            assert "Lists stay on today&#39;s scoring" in page.text or "Lists stay on today's scoring" in page.text
+            assert "data-v041-fill-done" in page.text
+            assert "data-v041-fill-note" not in page.text
+            assert "V-041 first fill done on 20" in page.text
+            assert "0 title(s) waiting for facts" in page.text
+
+            # A later gap (stale/removed fact) never turns the fill incomplete again.
+            with service.session_scope() as session:
+                session.execute(delete(LibraryFact).where(LibraryFact.title_key == fact_key))
+            page = client.get("/settings/library-facts")
+            assert page.status_code == 200
+            assert "data-v041-fill-done" in page.text
+            assert "data-v041-fill-note" not in page.text
+            assert "1 title(s) waiting for facts" in page.text
         finally:
             with service.session_scope() as session:
                 session.execute(delete(LibraryMedia).where(LibraryMedia.media_server_id == item_id))
-
-        fill = service.get_v041_fill_status()
-        page = client.get("/settings/library-facts")
-        if fill["complete"]:
-            assert "data-v041-fill-note" not in page.text
-        else:
-            assert "data-v041-fill-note" in page.text
+                session.execute(delete(LibraryFact).where(LibraryFact.title_key == fact_key))
+                session.execute(delete(V041State).where(V041State.key == "first_fill_complete_at"))
 
 
 def test_unresolved_episodes_are_not_counted_as_started_titles(tmp_path) -> None:

@@ -232,8 +232,10 @@ rating map such as `{"US": "R", "DE": "FSK 16"}`).
   failures pause the run instead of hammering TMDb.
 * Titles with only an IMDb id are resolved through TMDb `/find/{imdb_id}?external_source=imdb_id`
   (first same-type result); the resolved TMDb id is written back to the library row so the title
-  key becomes `{media_type}:{tmdb_id}` everywhere. Unresolved titles are recorded as missing and
-  retried after 30 days.
+  key becomes `{media_type}:{tmdb_id}` everywhere. Library Sync keeps that resolved TMDb id when
+  the Jellyfin row still has the same IMDb id (the Jellyfin payload alone would wipe it), and
+  drops it when the IMDb id changes so it is resolved again. Unresolved titles are recorded as
+  missing and retried after 30 days.
 * Facts are cached locally only, never committed to the repository or bundled in the image, and
   TMDb attribution applies (`This product uses the TMDb API but is not endorsed or certified by
   TMDb.`). Without TMDb credentials nothing is fetched and scoring falls back to library genres
@@ -280,17 +282,25 @@ pass. While the first fill is incomplete the older suggestion path keeps working
 `SCORING_VERSION` to `v041_recipe` refreshes the lists right away; switching back to
 `baseline` rebuilds suggestions and Stremio catalogs with today's path.
 
-The first fill gates the switch: until every library title has its TMDb facts and every session
-has its Jellyfin item details (runtime and show), the refresh returns `waiting`, keeps today's
-lists in place and the settings page shows a "V-041 First Fill In Progress" note with the
-remaining counts. Item details backfill to completion in one paced background pass (batches of
-50, saved per batch), so upcoming episodes join their show instead of appearing as their own
-title; an episode whose show cannot be identified is never emitted as a title. Items Jellyfin
-no longer returns (deleted titles) are marked not-found (`runtime_seconds = 0`) in the same
-batch, so one vanished item cannot hold the first fill open. A Playback Reporting import that
-hit its per-run row cap (4,000 rows) also counts as pending: the fill keeps waiting, and the
-background runner starts the next viewing-record pass by itself until the import has caught up
-with the plugin's history.
+The first fill gates the switch and is a one-time milestone: until every library title has its
+TMDb facts and every session has its Jellyfin item details (runtime and show) and the Playback
+Reporting import has caught up, the refresh returns `waiting`, keeps today's lists in place and
+the settings page shows a "V-041 First Fill In Progress" note with the remaining counts. The
+first time the fill is observed complete its date is stored in `v041_state`
+(`first_fill_complete_at`) and the fill stays complete from then on - it never falls back. An
+existing install whose fill is done already gets the milestone derived on its first check.
+Later gaps (a new title without facts, a fact past its 180-day refresh, a new session without
+item details) only appear as pending counts: those titles score with what is known, the recipe
+stays active, and the settings page shows "V-041 first fill done on <date>; N titles waiting
+for facts". Limited accounts still fail closed on titles without a usable rating. A library
+sync that added titles kicks a TMDb facts pass for them right away. Item details backfill to
+completion in one paced background pass (batches of 50, saved per batch), so upcoming episodes
+join their show instead of appearing as their own title; an episode whose show cannot be
+identified is never emitted as a title. Items Jellyfin no longer returns (deleted titles) are
+marked not-found (`runtime_seconds = 0`) in the same batch, so one vanished item cannot hold
+the first fill open. A Playback Reporting import that hit its per-run row cap (4,000 rows)
+counts as pending too: the background runner starts the next viewing-record pass by itself
+until the import has caught up with the plugin's history.
 
 ## Parental Limits For Limited Accounts
 
