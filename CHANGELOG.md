@@ -2,7 +2,7 @@
 
 All notable changes to Vanguarr are tracked here.
 
-## [1.0.0] - 2026-12-31
+## [1.0.0] - 2027-01-01
 
 ### Highlights
 

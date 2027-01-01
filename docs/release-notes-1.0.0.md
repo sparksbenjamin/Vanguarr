@@ -1,4 +1,4 @@
-# Vanguarr 1.0.0 — release notes (draft for the GitHub release)
+# Vanguarr 1.0.0
 
 **Personal suggestions that learn from what your household really watches**
 
