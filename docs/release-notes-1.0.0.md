@@ -67,16 +67,19 @@ record.
 
 1. Back up your Vanguarr data — at least `vanguarr.db` and `profiles/`, usually the whole
    `/data` volume or appdata folder.
-2. Pull the new image (tag `1.0.0` or `latest`) and restart the container with the same
+2. Keep a copy of the image you run today, so you can go back without a rebuild:
+   `docker tag ghcr.io/sparksbenjamin/vanguarr:latest vanguarr:before-1.0.0`
+   (use your own image name if it differs).
+3. Pull the new image (tag `v1.0.0` or `latest`) and restart the container with the same
    `/data` volume and environment variables.
-3. Vanguarr migrates the database automatically on startup. Existing profiles, suggestions,
+4. Vanguarr migrates the database automatically on startup. Existing profiles, suggestions,
    Stremio catalogs, request history and settings are kept.
-4. Watch the dashboard and Settings pages while the first fill runs. Both fills start by
+5. Watch the dashboard and Settings pages while the first fill runs. Both fills start by
    themselves on upgrade:
    * Viewing Record syncs playback history every 5 minutes (the first import catches up over a
      few runs on large histories).
    * Library Facts fetches TMDb facts in the background.
-5. Check Health and the new List Feedback tile. If you use the Jellyfin plugin, install the
+6. Check Health and the new List Feedback tile. If you use the Jellyfin plugin, install the
    matching 10.11 (`1.2.9.0`) or 12.3 (`1.2.10.0`) plugin build.
 
 New installs start on the new scoring (`v041_recipe`). Existing installs keep the scoring
@@ -110,9 +113,11 @@ scoring for requests.
 
 ## How to go back
 
-* Stop Vanguarr, restore your backed-up `/data` (database and profiles), and start the
-  previous image tag (`0.2.2`). This is the safest rollback and returns lists and settings
-  exactly as they were.
+* Stop Vanguarr, restore your backed-up `/data` (database and profiles), and start the image
+  you kept (`vanguarr:before-1.0.0`). This is the safest rollback and returns lists and
+  settings exactly as they were.
+* No `0.2.2` image is published on GHCR. If you did not keep yours, build it from the tag:
+  `docker build -t vanguarr:0.2.2 "https://github.com/sparksbenjamin/Vanguarr.git#0.2.2"`
 * If you only want to undo the new scoring without rolling back the image, set `Scoring
   Version` back to `baseline` in Settings → Tuning. You can also disable Viewing Record,
   Library Facts, Damp Out-Of-Season Holiday Titles or List Reasons in Settings while keeping
